@@ -1,0 +1,6 @@
+/target
+.DS_Store
+# local test data and exports
+*.db
+*.duckdb
+train-*

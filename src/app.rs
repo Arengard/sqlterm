@@ -1,0 +1,5443 @@
+//! The TUI. Panes, menus and editing follow LazyVim conventions (space leader with which-key groups,
+//! ctrl+h/j/k/l window moves, vim motions and text objects), plus sqlit's pane keys (e/q/r).
+
+use crate::HistoryEntry;
+use crate::db::{self, Canceller, Db, Kind, Table, ValueKind};
+use crate::{snippet, theme};
+use anyhow::Result;
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use ratatui::crossterm::{execute, terminal};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
+use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Cell, Clear, List, ListState, Paragraph, Row, Table as TableWidget, TableState, Wrap};
+use ratatui::{DefaultTerminal, Frame};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{LazyLock, mpsc};
+use std::time::{Duration, Instant};
+use tui_textarea::{CursorMove, TextArea};
+
+#[derive(PartialEq, Clone, Copy)]
+enum Pane {
+    Explorer,
+    Query,
+    Results,
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Mode {
+    Normal,
+    Insert,
+    Visual,
+    VisualLine,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Op {
+    Delete,
+    Change,
+    Yank,
+}
+
+/// Multi-key sequences waiting for their next key.
+#[derive(PartialEq, Clone, Copy)]
+enum Pending {
+    Leader,
+    /// A which-key group under the leader, e.g. `space f`.
+    Group(char),
+    /// ctrl+w
+    Window,
+    G,
+    Gc,
+    Op(Op),
+    /// Operator + `i`/`a` (around = true), waiting for the object char.
+    Object(Op, bool),
+    /// f/F/t/T waiting for the target char, optionally under an operator.
+    Find(char, Option<Op>),
+    Replace,
+    /// `>` (true) or `<` waiting for its repeat.
+    Indent(bool),
+    ResultsY,
+    /// `yf`: copy all rows as a format.
+    ResultsYF,
+    ResultsG,
+}
+
+type Menu = (&'static str, &'static [(&'static str, &'static str)]);
+
+/// `space x` and `ye`: every DuckDB file format, plus Markdown written as text.
+static EXPORT_MENU: LazyLock<Vec<(&'static str, &'static str)>> =
+    LazyLock::new(|| db::FORMATS.iter().map(|f| (&*f.key.to_string().leak(), f.label)).chain([("m", "Markdown")]).collect());
+
+impl Pending {
+    fn menu(self) -> Option<Menu> {
+        Some(match self {
+            Pending::Leader => (
+                "Leader",
+                &[
+                    ("space", "Find object"),
+                    ("e", "Explorer"),
+                    ("/", "Search results"),
+                    ("?", "Help"),
+                    ("o", "Edit query in $EDITOR"),
+                    ("f", "+find"),
+                    ("c", "+code"),
+                    ("d", "+database"),
+                    ("s", "+search"),
+                    ("w", "+windows"),
+                    ("x", "+export"),
+                    ("u", "+ui"),
+                    ("q", "+quit"),
+                ],
+            ),
+            Pending::Group('f') => ("+find", &[("f", "Find object"), ("r", "Recent queries"), ("s", "Saved queries"), ("n", "New query"), ("c", "Connect…")]),
+            Pending::Group('c') => (
+                "+code",
+                &[("f", "Format query"), ("r", "Run query"), ("s", "Run statement"), ("w", "Save query"), ("W", "Save query as"), ("x", "Cancel query")],
+            ),
+            Pending::Group('d') => {
+                ("+database", &[("c", "Connect…"), ("n", "New connection"), ("x", "Disconnect"), ("r", "Refresh explorer"), ("i", "Import file…")])
+            }
+            Pending::Group('s') => ("+search", &[("h", "Help pages"), ("k", "Keymaps"), ("s", "Saved queries"), ("r", "Search results")]),
+            Pending::Group('w') => (
+                "+windows",
+                &[
+                    ("h", "Go left (explorer)"),
+                    ("l", "Go right (query)"),
+                    ("j", "Go down (results)"),
+                    ("k", "Go up (query)"),
+                    ("m", "Maximize"),
+                    ("e", "Toggle explorer"),
+                ],
+            ),
+            Pending::Group('q') => ("+quit", &[("q", "Quit")]),
+            Pending::Group('u') => ("+ui", &[("C", "Colorscheme…"), ("v", "Toggle vim mode"), ("k", "Keymaps…")]),
+            Pending::Group('x') => ("+export", EXPORT_MENU.as_slice()),
+            Pending::Window => ("Window", &[("h", "Left"), ("j", "Down"), ("k", "Up"), ("l", "Right"), ("w", "Next"), ("o", "Maximize")]),
+            Pending::G => ("g", &[("g", "First line"), ("c", "Comment…"), ("r", "Run query"), ("s", "Run statement at cursor")]),
+            Pending::Gc => ("Comment", &[("c", "Toggle line comment")]),
+            Pending::Op(_) => (
+                "Motion",
+                &[
+                    ("d/c/y", "Line"),
+                    ("w b e", "Word"),
+                    ("iw aw", "Inner/around word"),
+                    ("i( i\" i'", "Inside pair"),
+                    ("$ 0 ^", "Line end/start"),
+                    ("f t F T", "To char"),
+                    ("j k G", "Lines"),
+                ],
+            ),
+            Pending::ResultsY => ("Copy", &[("c", "Cell"), ("y", "Row"), ("a", "All (TSV)"), ("f", "+copy as…"), ("e", "+export to file…")]),
+            Pending::ResultsYF => ("Copy as", &[("c", "CSV"), ("j", "JSON"), ("m", "Markdown")]),
+            Pending::ResultsG => ("Go to", &[("g", "First row")]),
+            _ => return None,
+        })
+    }
+}
+
+enum Popup {
+    /// Your key mappings and the built-in keys to map; `capture` waits for the new key of (context, keys).
+    Keymaps {
+        input: TextArea<'static>,
+        sel: usize,
+        capture: Option<(String, String)>,
+    },
+    /// Colorscheme picker; moving previews, esc goes back to `before`.
+    Themes {
+        sel: usize,
+        before: usize,
+    },
+    /// New/edit connection: asks for the name, then the URL.
+    Prompt {
+        input: TextArea<'static>,
+        name: Option<String>,
+        editing: Option<usize>,
+    },
+    Picker {
+        input: TextArea<'static>,
+        sel: usize,
+    },
+    /// Fuzzy finder over database objects (LazyVim's space space).
+    Finder {
+        input: TextArea<'static>,
+        sel: usize,
+    },
+    /// Fuzzy column picker for the results grid (sqlit's `f`).
+    Columns {
+        input: TextArea<'static>,
+        sel: usize,
+    },
+    /// Query history (library = false) or saved queries (library = true).
+    Queries {
+        library: bool,
+        sel: usize,
+        filter: String,
+        filtering: bool,
+    },
+    SaveAs(TextArea<'static>),
+    Search(TextArea<'static>),
+    /// A y/n question; `y` does `action`.
+    Confirm {
+        message: String,
+        action: ConfirmAction,
+    },
+    /// New table, or new columns for one: names and types, with type completion.
+    TableForm(Box<TableForm>),
+    /// Where `m` can send a table: other databases on this server, or other connections.
+    MoveTo {
+        schema: String,
+        table: String,
+        dests: Vec<(String, Dest)>,
+        sel: usize,
+    },
+    /// A name or type for an explorer change; enter does `op` with it.
+    ObjectPrompt {
+        title: String,
+        input: TextArea<'static>,
+        op: PendingOp,
+    },
+    Command(TextArea<'static>),
+    Value {
+        column: String,
+        value: String,
+    },
+    /// Index into `HELP_SECTIONS`, and how far its page is scrolled.
+    Help {
+        section: usize,
+        scroll: u16,
+    },
+    /// Export path for the results, in the format with this menu key.
+    Export {
+        fmt_key: char,
+        input: TextArea<'static>,
+    },
+    /// Name of the table the front of `App::import_queue` is imported as.
+    ImportName(TextArea<'static>),
+    /// Path of a data file to import (`space d i`).
+    ImportPath(TextArea<'static>),
+}
+
+impl Popup {
+    /// The text input, for popups that have one.
+    fn input_mut(&mut self) -> Option<&mut TextArea<'static>> {
+        match self {
+            Popup::Prompt { input, .. }
+            | Popup::Picker { input, .. }
+            | Popup::Finder { input, .. }
+            | Popup::Columns { input, .. }
+            | Popup::Export { input, .. }
+            | Popup::ObjectPrompt { input, .. }
+            | Popup::Keymaps { input, .. } => Some(input),
+            Popup::SaveAs(input) | Popup::Search(input) | Popup::Command(input) | Popup::ImportName(input) | Popup::ImportPath(input) => Some(input),
+            Popup::Queries { .. }
+            | Popup::Confirm { .. }
+            | Popup::Value { .. }
+            | Popup::Help { .. }
+            | Popup::Themes { .. }
+            | Popup::TableForm(_)
+            | Popup::MoveTo { .. } => None,
+        }
+    }
+}
+
+/// One column row of the table form.
+#[derive(Default)]
+struct FormCol {
+    name: String,
+    ty: String,
+    pk: bool,
+    not_null: bool,
+    default: String,
+    /// `table` or `table(column)` this column points to.
+    references: String,
+}
+
+/// Fields per column row: name, type, PK, not null, default, references.
+const FORM_FIELDS: usize = 6;
+
+/// The new-table / add-columns form. Fields in tab order: the table name (when creating), then the row fields.
+struct TableForm {
+    /// Some when adding columns to this existing table.
+    adding: Option<(String, String)>,
+    table: String,
+    cols: Vec<FormCol>,
+    at: usize,
+    /// The highlighted type suggestion.
+    sel: usize,
+    types: &'static [&'static str],
+    /// Tables a column can reference.
+    tables: Vec<String>,
+    error: Option<String>,
+}
+
+impl TableForm {
+    fn new(adding: Option<(String, String)>, types: &'static [&'static str], tables: Vec<String>) -> TableForm {
+        TableForm { adding, table: String::new(), cols: vec![FormCol::default()], at: 0, sel: 0, types, tables, error: None }
+    }
+
+    /// Index of the first column field.
+    fn base(&self) -> usize {
+        usize::from(self.adding.is_none())
+    }
+
+    fn last(&self) -> usize {
+        self.base() + FORM_FIELDS * self.cols.len() - 1
+    }
+
+    /// (row, field) of the focused field; None on the table name.
+    fn pos(&self) -> Option<(usize, usize)> {
+        let i = self.at.checked_sub(self.base())?;
+        Some((i / FORM_FIELDS, i % FORM_FIELDS))
+    }
+
+    /// The focused text field; None on a checkbox.
+    fn field(&mut self) -> Option<&mut String> {
+        match self.pos() {
+            None => Some(&mut self.table),
+            Some((r, 0)) => Some(&mut self.cols[r].name),
+            Some((r, 1)) => Some(&mut self.cols[r].ty),
+            Some((r, 4)) => Some(&mut self.cols[r].default),
+            Some((r, 5)) => Some(&mut self.cols[r].references),
+            Some(_) => None,
+        }
+    }
+
+    /// Types (or, in References, tables) starting with what the focused field holds, an exact match first.
+    fn suggestions(&self) -> Vec<&str> {
+        let (typed, pool): (String, Vec<&str>) = match self.pos() {
+            Some((r, 1)) => (self.cols[r].ty.to_lowercase(), self.types.to_vec()),
+            Some((r, 5)) => (self.cols[r].references.to_lowercase(), self.tables.iter().map(String::as_str).collect()),
+            _ => return vec![],
+        };
+        let mut out: Vec<&str> = pool.into_iter().filter(|t| t.to_lowercase().starts_with(&typed)).collect();
+        out.sort_by_key(|t| t.to_lowercase() != typed);
+        if out.len() == 1 && out[0].to_lowercase() == typed { vec![] } else { out }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let n = self.suggestions().len();
+        self.error = None;
+        match key.code {
+            KeyCode::Down if n > 0 => self.sel = (self.sel + 1) % n,
+            KeyCode::Char('n') if ctrl && n > 0 => self.sel = (self.sel + 1) % n,
+            KeyCode::Up if n > 0 => self.sel = (self.sel + n - 1) % n,
+            KeyCode::Char('p') if ctrl && n > 0 => self.sel = (self.sel + n - 1) % n,
+            KeyCode::Down => self.at = (self.at + FORM_FIELDS).min(self.last()),
+            KeyCode::Up if self.at >= self.base() + FORM_FIELDS => self.at -= FORM_FIELDS,
+            KeyCode::Char('d') if ctrl => {
+                if let Some((r, _)) = self.pos()
+                    && self.cols.len() > 1
+                {
+                    self.cols.remove(r);
+                    self.at = self.at.min(self.last());
+                }
+            }
+            KeyCode::Tab => {
+                if let Some(t) = self.suggestions().get(self.sel).map(|t| t.to_string())
+                    && let Some(f) = self.field()
+                    && !f.is_empty()
+                {
+                    *f = t;
+                }
+                self.at += 1;
+                if self.at > self.last() {
+                    self.cols.push(FormCol::default());
+                }
+                self.sel = 0;
+            }
+            KeyCode::BackTab => {
+                self.at = self.at.saturating_sub(1);
+                self.sel = 0;
+            }
+            // Space or x toggles the checkbox under the cursor.
+            KeyCode::Char(' ' | 'x') if matches!(self.pos(), Some((_, 2 | 3))) => {
+                let Some((r, f)) = self.pos() else { return };
+                let c = &mut self.cols[r];
+                if f == 2 { c.pk = !c.pk } else { c.not_null = !c.not_null }
+            }
+            KeyCode::Backspace => {
+                self.field().map(String::pop);
+                self.sel = 0;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if let Some(f) = self.field() {
+                    f.push(c);
+                }
+                self.sel = 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// The SQL the form describes, or what's missing.
+    fn sql(&self, db: &dyn Db) -> Result<String, String> {
+        let q = |s: &str| db::quote_ident(db.quote(), s.trim());
+        let cols: Vec<&FormCol> = self.cols.iter().filter(|c| !c.name.trim().is_empty() || !c.ty.trim().is_empty()).collect();
+        if let Some(c) = cols.iter().find(|c| c.ty.trim().is_empty()) {
+            return Err(format!("column {} needs a type", c.name.trim()));
+        }
+        if cols.iter().any(|c| c.name.trim().is_empty()) {
+            return Err("every column needs a name".into());
+        }
+        if cols.is_empty() {
+            return Err("add at least one column".into());
+        }
+        // A key column is NOT NULL anyway; saying so lets SQL Server key it.
+        let def = |c: &FormCol| {
+            let mut d = format!("{} {}", q(&c.name), c.ty.trim());
+            if c.pk || c.not_null {
+                d += " NOT NULL";
+            }
+            if !c.default.trim().is_empty() {
+                d += &format!(" DEFAULT {}", c.default.trim());
+            }
+            d
+        };
+        let keys: Vec<&&FormCol> = cols.iter().filter(|c| c.pk).collect();
+        // Table-level, since MySQL ignores REFERENCES written on the column.
+        let fks: Vec<&&FormCol> = cols.iter().filter(|c| !c.references.trim().is_empty()).collect();
+        if !fks.is_empty() && !db.has_foreign_keys() {
+            return Err("this database has no foreign keys; clear References".into());
+        }
+        match &self.adding {
+            Some((schema, table)) => {
+                let mut out = cols
+                    .iter()
+                    .map(|c| db.ddl_sql(&db::Ddl::AddColumn { schema, table, definition: &def(c) }).map_err(|e| e.to_string()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !keys.is_empty() {
+                    let named: Vec<(String, String)> = keys.iter().map(|c| (c.name.trim().to_string(), c.ty.trim().to_string())).collect();
+                    out.push(db.primary_key_sql(schema, table, &named).map_err(|e| e.to_string())?);
+                }
+                for c in &fks {
+                    out.push(db.foreign_key_sql(schema, table, c.name.trim(), &c.references).map_err(|e| e.to_string())?);
+                }
+                Ok(out.join(";\n"))
+            }
+            None if self.table.trim().is_empty() => Err("the table needs a name".into()),
+            None => {
+                let mut body: Vec<String> = cols.iter().map(|c| format!("  {}", def(c))).collect();
+                if !keys.is_empty() {
+                    body.push(format!("  PRIMARY KEY ({})", keys.iter().map(|c| q(&c.name)).collect::<Vec<_>>().join(", ")));
+                }
+                body.extend(fks.iter().map(|c| format!("  FOREIGN KEY ({}) REFERENCES {}", q(&c.name), c.references.trim())));
+                Ok(format!("CREATE TABLE {} (\n{}\n)", q(&self.table), body.join(",\n")))
+            }
+        }
+    }
+}
+
+/// A row of the keymaps screen: a built-in key (with the keys to map to, `rhs`) or one of your mappings (`rhs` None).
+struct KeyRow {
+    ctx: String,
+    keys: String,
+    desc: String,
+    rhs: Option<String>,
+}
+
+enum ConfirmAction {
+    DeleteConnection(usize),
+    RunSql(String),
+    /// Copy schema.table to connection `conn`.
+    CopyTo {
+        schema: String,
+        table: String,
+        conn: usize,
+    },
+}
+
+/// Marks a copy to another connection where a query's SQL would be, so it stays out of history.
+const COPY_LABEL: &str = "-- sqlterm copy";
+
+/// A destination in the `m` list.
+#[derive(Clone)]
+enum Dest {
+    /// Another database on the same server: the table moves there.
+    Database(String),
+    /// Another saved connection: the table is copied there and the original stays.
+    Conn(usize),
+}
+
+/// An explorer change waiting for the name or type the prompt asks for.
+enum PendingOp {
+    Rename { kind: Kind, schema: String, name: String },
+    RenameColumn { schema: String, table: String, column: String },
+    Copy { schema: String, name: String },
+    CreateDatabase,
+    RenameDatabase { name: String },
+    ForeignKey { schema: String, table: String, column: String },
+    SetType { schema: String, table: String, column: String },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Item {
+    Conn(usize),
+    /// The server's databases (SQL Server); enter on one switches to it.
+    Databases,
+    Database(usize),
+    Folder(Kind),
+    Obj(usize),
+    Column(usize, usize),
+}
+
+/// The connection handed back by the query thread, with each statement's result and the first error.
+type QueryDone = (Box<dyn Db>, Vec<(String, Table)>, Option<anyhow::Error>);
+
+struct Conn {
+    name: String,
+    url: String,
+    /// False for a target passed on the command line.
+    saved: bool,
+}
+
+struct Node {
+    kind: Kind,
+    schema: String,
+    name: String,
+    /// (name, type) per column, while expanded.
+    columns: Option<Vec<(String, String)>>,
+    /// Primary-key columns, loaded with `columns`.
+    pk: Vec<String>,
+}
+
+/// A query running on a worker thread. The connection travels with it and comes back on `rx`.
+struct Running {
+    rx: mpsc::Receiver<QueryDone>,
+    cancel: Option<Canceller>,
+    started: Instant,
+    sql: String,
+    conn: usize,
+}
+
+/// One executed statement's output; a script yields one per statement, shown as tabs.
+struct ResultSet {
+    sql: String,
+    table: Table,
+    /// (type label, kind) per column, computed once.
+    kinds: Vec<(String, ValueKind)>,
+}
+
+static NO_TABLE: Table = Table { headers: Vec::new(), rows: Vec::new(), types: Vec::new() };
+
+struct Completion {
+    items: Vec<String>,
+    /// What accepting each item does, beside inserting it.
+    kinds: Vec<CItem>,
+    sel: usize,
+    /// Chars before the cursor that the accepted item replaces.
+    prefix: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CItem {
+    Word,
+    /// A live template from `snippet::TEMPLATES`.
+    Template(usize),
+    /// A postfix template key, after `table.`.
+    Postfix(&'static str),
+}
+
+/// A live template being filled in: its variables in Tab order, at absolute editor positions.
+struct Snippet {
+    stops: Vec<snippet::Stop>,
+    cur: usize,
+    end: (usize, usize),
+    /// Length of the current variable's line when the cursor entered it, to measure what was typed.
+    entry_len: usize,
+}
+
+/// A row in the history/library popup.
+struct QItem {
+    key: String,
+    label: String,
+    sql: String,
+}
+
+struct App {
+    conns: Vec<Conn>,
+    active: Option<usize>,
+    db: Option<Box<dyn Db>>,
+    /// The connected database's identifier quote, kept while `db` is lent to a query thread.
+    quote: char,
+    dialect: db::Dialect,
+    snippet: Option<Snippet>,
+    running: Option<Running>,
+    settings: crate::Settings,
+    keymap: crate::keymap::Keymap,
+    /// Databases found in Docker and the clouds for the connection picker, filled in from a background thread.
+    found: Vec<crate::discover::Found>,
+    found_rx: Option<mpsc::Receiver<Vec<crate::discover::Found>>>,
+    expanded: bool,
+    objects: Vec<Node>,
+    open_folders: BTreeSet<Kind>,
+    /// The server's databases and the current one, where it has several.
+    databases: (Vec<String>, String),
+    databases_open: bool,
+    /// (relation name, column names) for autocomplete, loaded on first use.
+    all_columns: Option<Vec<(String, Vec<String>)>>,
+    tree_sel: usize,
+    tree_filter: String,
+    tree_filtering: bool,
+    editor: TextArea<'static>,
+    editor_area: Rect,
+    mode: Mode,
+    /// Name of the saved query loaded in the editor.
+    doc_name: Option<String>,
+    completion: Option<Completion>,
+    /// When a plain `j` was last typed in insert mode, so a quick second `j` escapes.
+    insert_j: Option<Instant>,
+    /// Last f/F/t/T (kind, char), for `;` and `,`.
+    last_find: Option<(char, char)>,
+    /// One per executed statement, in order; empty means no result.
+    results: Vec<ResultSet>,
+    /// The visible entry of `results`.
+    res_tab: usize,
+    /// Indices into the current table's rows that pass the filter.
+    res_rows: Vec<usize>,
+    res_sel: usize,
+    res_off: usize,
+    res_col: usize,
+    res_col_off: usize,
+    res_height: usize,
+    res_filter: String,
+    res_filtering: bool,
+    /// Last query error, shown in the results pane until the next run.
+    error: Option<String>,
+    /// Client-side sort: (column, ascending).
+    sort: Option<(usize, bool)>,
+    pane: Pane,
+    pending: Option<Pending>,
+    popup: Option<Popup>,
+    show_explorer: bool,
+    maximized: bool,
+    history: crate::History,
+    saved: crate::Saved,
+    status: Result<String, String>,
+    quit: bool,
+    /// `space o` asks the event loop, which owns the terminal, to suspend into $EDITOR.
+    edit_external: bool,
+    /// Whether the kitty keyboard flags are pushed, so suspending can pop and re-push them.
+    enhanced: bool,
+    /// Dropped files still to name, front first.
+    import_queue: VecDeque<String>,
+    /// Named files: (path, table), imported together once the queue is empty.
+    import_plan: Vec<(String, String)>,
+    /// Height of the help page, for ctrl+d/ctrl+u.
+    help_height: u16,
+    /// The (kind, name, column) an explorer change targets, selected once it runs and the explorer reloads.
+    reselect: Option<(Kind, String, Option<String>)>,
+}
+
+const JJ_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// One line of a help page.
+enum HelpLine {
+    /// A paragraph, wrapped to the page width.
+    Text(&'static str),
+    /// Keys and what they do.
+    Key(&'static str, &'static str),
+    Blank,
+}
+
+struct HelpSection {
+    title: &'static str,
+    lines: &'static [HelpLine],
+}
+
+use HelpLine as H;
+
+/// The help pages. `?` opens the page for the focused pane, so keep Explorer, Query editor and Results at 2, 3 and 4.
+const HELP_SECTIONS: &[HelpSection] = &[
+    HelpSection {
+        title: "Getting started",
+        lines: &[
+            H::Text("sqlterm is a terminal SQL client for DuckDB, SQLite, PostgreSQL, MySQL, SQL Server and a dozen more. It also opens data files such as Parquet and CSV."),
+            H::Blank,
+            H::Text(
+                "The screen has three panes. The explorer on the left lists your connections and the tables in the open database. The query editor is at the top right. Results are at the bottom right.",
+            ),
+            H::Blank,
+            H::Text(
+                "The query editor works like vim. It starts in normal mode, where keys move and edit. Press i to type (insert mode), and esc or jj to go back. v and V select text (visual mode). The badge at the bottom left shows the mode, or EXPLORER or RESULTS when another pane has focus.",
+            ),
+            H::Blank,
+            H::Text(
+                "Press space outside insert mode to open the leader menu. It lists every key that can follow. Entries with a + open a group. The bottom line always shows the main keys for the focused pane.",
+            ),
+            H::Blank,
+            H::Text("Moving between panes"),
+            H::Key("ctrl+h/j/k/l", "Go to the pane on the left, below, above or on the right. Not in insert mode."),
+            H::Key("ctrl+w h/j/k/l", "The same, vim style. ctrl+w w goes to the next pane. ctrl+w o maximizes."),
+            H::Key("e  q  r", "Go to the explorer, query editor or results. In the query editor only q works, since e and r are vim keys there."),
+            H::Key("alt+e/q/r", "The same jumps from any mode, insert mode included."),
+            H::Key("tab  shift+tab", "Go to the next or previous pane. Not in insert mode."),
+            H::Key("space e", "Show or focus the explorer. Pressed in the explorer, it hides it."),
+            H::Key("space w m", "Maximize the focused pane, or restore it."),
+            H::Key(
+                "space u C",
+                "Pick a colorscheme. j/k preview, enter keeps it (it's remembered), esc goes back. :colorscheme name switches directly. terminal uses your terminal's colors.",
+            ),
+            H::Blank,
+            H::Text("Quitting and help"),
+            H::Key("ctrl+q", "Quit from anywhere."),
+            H::Key(":q  space q q", "Quit."),
+            H::Key(":colorscheme name", "Switch colorscheme. Without a name it opens the picker."),
+            H::Key("ctrl+c", "Quit, from normal mode, the explorer or results. In insert mode it copies instead."),
+            H::Key("?", "Open this help at the page for the focused pane."),
+            H::Key("space ?  space s h", "Open this help at this page."),
+            H::Key(":help  :h", "Open this help at this page."),
+            H::Key("space s k", "Open this help at the leader menu page."),
+            H::Blank,
+            H::Text(
+                "Inside this help: j/k scroll, ctrl+d/ctrl+u scroll half a page, g/G go to the top or bottom, h/l or tab change page, 1 to 8 jump to a page, q or esc close.",
+            ),
+        ],
+    },
+    HelpSection {
+        title: "Connections",
+        lines: &[
+            H::Text("A connection is a name plus a URL or a file path. sqlterm saves it and lists it in the explorer."),
+            H::Blank,
+            H::Text("Create a connection"),
+            H::Key("a  n", "In the explorer, add a new connection."),
+            H::Key("space d n", "Add a new connection from anywhere."),
+            H::Text(
+                "sqlterm asks for a name, then for a URL or file path. It tries to open it and saves it only if that works. If it fails, the error shows at the bottom and the prompt stays open so you can fix it.",
+            ),
+            H::Blank,
+            H::Text("What you can type as the URL or path"),
+            H::Key(
+                "data.duckdb",
+                "A DuckDB file. .ddb works too. A new file is created. sqlterm runs DuckDB 2.0: files it creates can't be opened by DuckDB 1.x tools, while 1.x files open fine. In 2.0 lambdas are written lambda x: x + 1; the old x -> x + 1 is off.",
+            ),
+            H::Key("duckdb:///abs/path.duckdb", "A DuckDB file as a URL. Use three slashes for an absolute path."),
+            H::Key("duckdb://", "An in-memory DuckDB database. :memory: does the same."),
+            H::Key("app.db", "A .db file is checked by its header and opens as DuckDB or SQLite. A new or empty .db file becomes a DuckDB database."),
+            H::Key("app.sqlite", "A SQLite file. .sqlite3 works too. A new file becomes a SQLite database."),
+            H::Key("sqlite:///path/app.db", "A SQLite file as a URL. sqlite:// alone is an in-memory SQLite database."),
+            H::Key(
+                "postgres://user:pass@host:5432/db",
+                "PostgreSQL. postgresql:// works too. TLS is used when the server offers it; add ?sslmode=require to insist, or verify-ca / verify-full to check the certificate.",
+            ),
+            H::Key("cockroachdb://  redshift://  supabase://", "Postgres-compatible services, with the same URL shape as postgres://."),
+            H::Key(
+                "mysql://user:pass@host:3306/db",
+                "MySQL. mariadb:// for MariaDB. TLS when offered; ?ssl-mode=required, verify_ca or verify_identity to insist.",
+            ),
+            H::Key("md:db  motherduck://db", "MotherDuck. The token comes from MOTHERDUCK_TOKEN or ?motherduck_token=."),
+            H::Key("clickhouse://user:pass@host:8123/db", "ClickHouse over HTTP. clickhouses:// or ?secure=true for HTTPS."),
+            H::Key("trino://user@host:8080/catalog/schema", "Trino. presto:// for Presto, trinos:// or ?ssl=true for HTTPS."),
+            H::Key("libsql://db.turso.io?authToken=...", "Turso. libsql+http://host:8080 for a local sqld."),
+            H::Key("d1://ACCOUNT_ID/DATABASE_ID?token=...", "Cloudflare D1, through the API. The token can also come from CLOUDFLARE_API_TOKEN."),
+            H::Key(
+                "fly+sqlite://APP/data/app.db",
+                "A SQLite file on a Fly.io machine, live, over fly ssh (the fly CLI must be logged in). Read-only by default: writes are refused. Add ?mode=rw for full access; writes then go to the live database. Esc ends the session; enter on the connection starts a new one.",
+            ),
+            H::Key("surrealdb://user:pass@host:8000/ns/db", "SurrealDB. Queries are SurrealQL."),
+            H::Key("databricks://token:TOKEN@host/WAREHOUSE_ID", "Databricks SQL warehouse. Add ?catalog= and &schema=."),
+            H::Key("bigquery://PROJECT/DATASET?location=US", "BigQuery, signed in through gcloud auth login (or ?token=)."),
+            H::Key("snowflake://ACCOUNT/DB/SCHEMA?warehouse=WH&token=...", "Snowflake, with a programmatic access token."),
+            H::Key(
+                "...?ssh=user@jumphost:22",
+                "Tunnel any network URL through SSH. Add ssh_password=, or ssh_key=~/.ssh/key (and ssh_key_passphrase=); otherwise the SSH agent and ~/.ssh keys are tried. In sqlserver:// strings write ;ssh=...; instead.",
+            ),
+            H::Key("passwords", "Saved passwords and tokens go to the OS keyring (Keychain on macOS); connections.json keeps <keyring> in their place."),
+            H::Key("localhost:5432/postgres", "host:port/db without a scheme is PostgreSQL too. The user defaults to your OS user."),
+            H::Key("sqlserver://host:1433;user=sa;password=...;databaseName=master;trustServerCertificate=true", "SQL Server. mssql:// works too."),
+            H::Key(
+                "~/.duckdbrc",
+                "Every DuckDB connection runs this file first, like the duckdb CLI, so its LOADs, macros and SETs apply. Dot-commands such as .mode are skipped. A failing line shows at the bottom but doesn't stop the connection.",
+            ),
+            H::Key(
+                "sales.parquet",
+                "A data file opens as an in-memory DuckDB database with one view, named after the file. .csv, .tsv, .json, .ndjson and .jsonl work too, also with .gz at the end. The path can be a URL such as https://, s3://, gs:// or hf://, which DuckDB reads itself.",
+            ),
+            H::Blank,
+            H::Text("Use connections in the explorer"),
+            H::Key("enter  l", "Connect to the connection under the cursor. On the open connection, fold or unfold it."),
+            H::Key(
+                "space d c  space f c",
+                "Pick a connection by name and connect. The picker also lists databases it finds (below). You can also type a new URL, file path or address and pick the green Connect to row: sqlterm opens it and saves it as a connection.",
+            ),
+            H::Key("e  r", "Edit the connection. It asks for the name, then the URL, both filled in."),
+            H::Key("D", "Duplicate the connection under a new name."),
+            H::Key("d  delete", "Delete the connection. It asks y/n first."),
+            H::Key("x  space d x", "Disconnect."),
+            H::Blank,
+            H::Text("Databases the picker finds"),
+            H::Key(
+                "docker",
+                "Running containers of Postgres, MySQL, MariaDB, SQL Server, CockroachDB, ClickHouse, Trino, libsql and SurrealDB, on the port they publish. The user and password come from the container's environment (POSTGRES_PASSWORD, MYSQL_ROOT_PASSWORD, MSSQL_SA_PASSWORD...). Pick one to connect; it's saved as a connection.",
+            ),
+            H::Key(
+                "azure  aws  gcp",
+                "Cloud databases the az, aws and gcloud CLIs can see, when they're installed and signed in: Azure SQL and flexible servers, AWS RDS and Redshift (default region), GCP Cloud SQL. They show up after a few seconds. Picking one puts its URL in the input without a password: add it, then pick Connect to.",
+            ),
+            H::Text("Saved connections and containers you already saved aren't listed twice."),
+            H::Blank,
+            H::Text("SSH tunnels"),
+            H::Text(
+                "Add ssh=user@jumphost[:port] to any network URL to reach the database through that host. In sqlserver:// strings write ;ssh=...; like the other settings. The host and port in the URL are the database as the jump host sees it.",
+            ),
+            H::Key("ssh_password=...", "Log in with a password."),
+            H::Key("ssh_key=~/.ssh/key", "Log in with a key file. Add ssh_key_passphrase= if it's encrypted."),
+            H::Key("neither", "Try the SSH agent, then ~/.ssh/id_ed25519, id_ecdsa and id_rsa."),
+            H::Text(
+                "The jump host's key is checked against ~/.ssh/known_hosts. An unknown host connects with a warning; a changed key is refused. postgres:// with sslmode=verify-full can't work through a tunnel, since the certificate is checked against 127.0.0.1; use require or verify-ca.",
+            ),
+            H::Blank,
+            H::Text("From the shell"),
+            H::Key("sqlterm", "Start with your saved connections."),
+            H::Key("sqlterm <name|url|file>", "Start connected to a saved connection, a URL or a file. A URL or file given here is not saved."),
+            H::Key("sqlterm add <name> <url>", "Save a connection without opening it."),
+            H::Key("sqlterm rm <name>", "Delete a saved connection."),
+            H::Key("sqlterm list", "Print the saved connections."),
+            H::Key("sqlterm <target> -e \"SQL\"", "Run SQL, print the result as a table, and exit."),
+            H::Blank,
+            H::Text(
+                "Connections are saved in connections.json in the sqlterm config folder. On macOS that is ~/Library/Application Support/sqlterm/. On Linux it is ~/.config/sqlterm/. Passwords and tokens in URLs go to the OS keyring (Keychain on macOS, Credential Manager on Windows, Secret Service on Linux) and the file keeps <keyring> in their place. Without a keyring they stay in the file, which only your user can read.",
+            ),
+        ],
+    },
+    HelpSection {
+        title: "Explorer",
+        lines: &[
+            H::Text(
+                "The explorer lists your connections. The open connection unfolds into folders by object kind: Tables, Views, Functions, Procedures, Indexes, Triggers and Sequences. Tables and Views start open. On SQL Server a Databases folder comes first: it shows the current database, and enter on another switches to it (USE). Running USE in the editor updates the explorer too.",
+            ),
+            H::Blank,
+            H::Key("j  k  ↓  ↑", "Move down or up."),
+            H::Key("g  G", "Go to the first or last row. Home and End work too."),
+            H::Key("enter", "On a table or view, select its first 100 rows. On a folder, open or close it. On a connection, connect."),
+            H::Key("l  →", "Open a folder or connection. On a table or view, show its columns. Press again to hide them."),
+            H::Key("h  ←  backspace", "Hide the columns, close the folder, or go to the parent."),
+            H::Key("s  P", "Select the first 100 rows of the table or view. The SQL goes into the editor and runs."),
+            H::Key("S", "Summarize the table: per column statistics (DuckDB)."),
+            H::Key("/", "Filter objects by name. Enter keeps the filter, esc clears it."),
+            H::Key("esc", "Clear the filter."),
+            H::Key("R  f", "Refresh the object list."),
+            H::Key("z", "Collapse everything."),
+            H::Key("space space", "Find an object by fuzzy name and jump to it."),
+            H::Blank,
+            H::Text("On a table, view or other object"),
+            H::Key("r", "Rename it. Type the new name and press enter. Tables and views only; SQLite can't rename views."),
+            H::Key("d  delete", "Drop it. A window shows the exact SQL first: y runs it, any other key cancels."),
+            H::Key("c", "Copy a table, structure and data, to a new table. The name starts as name_copy."),
+            H::Key(
+                "m",
+                "Move or copy the table: pick from a list. \"move to database ...\" moves it to another database on the same server and shows the SQL first: SQL Server copies it in one transaction (columns, types, identity and the primary key; defaults, other indexes, foreign keys and triggers stay behind) and drops the original, and if anything fails nothing changes; MySQL and MariaDB move it whole with RENAME TABLE. \"copy to ...\" copies it to another saved connection, even another kind of database: the table is made there with the nearest types and the primary key, every row is copied and counted, and the original stays. Binary columns can't be copied yet.",
+            ),
+            H::Key("a", "Add columns to the table in the table form (below): name, type, PK, Not null, default, References."),
+            H::Key("i", "Write an INSERT for the table into the editor, with every column."),
+            H::Key("y", "Copy the name to the clipboard."),
+            H::Key("Y", "Copy the schema-qualified name, quoted."),
+            H::Key("K", "Show the CREATE statement (DuckDB and SQLite, and Postgres views)."),
+            H::Key(
+                "a on Tables",
+                "On the Tables folder, create a table in the table form. Tables shows even when the database is empty, so the first table can be made here.",
+            ),
+            H::Text("After a change runs, the explorer reloads and the cursor stays on the changed object."),
+            H::Blank,
+            H::Text("On a database (SQL Server's Databases folder)"),
+            H::Key("enter", "Switch to it."),
+            H::Key("a", "Switch to it and open the new-table form. On the Databases folder, create a database."),
+            H::Key("r", "Rename it."),
+            H::Key("d  delete", "Drop it. It shows the SQL and asks y/n first; dropping the current database switches to master first."),
+            H::Blank,
+            H::Text(
+                "In the table form each row has a name, type, PK and Not null checkboxes, a default (a SQL value such as 0 or 'none'), and References: the table, or table(column), it points to as a foreign key. Tab goes to the next field and takes the highlighted type or table; tab past the last row adds a row. Space toggles a checkbox. ↑ ↓ (or ctrl+n ctrl+p) pick a suggestion, ctrl+d removes the row, enter shows the SQL to run, esc cancels.",
+            ),
+            H::Blank,
+            H::Text("On a column of a table"),
+            H::Key("r", "Rename the column."),
+            H::Key("t", "Change the column's type. The prompt starts with the current type. SQLite can't do this, and DuckDB can't for a key column."),
+            H::Key("p", "Make the column the primary key. It shows the SQL and asks y/n first. Key columns show pk."),
+            H::Key("F", "Add a foreign key: type the table, or table(column), it references."),
+            H::Key("d  delete", "Drop the column. It shows the SQL and asks y/n first."),
+            H::Key("a", "Add another column to the table."),
+            H::Key("y  Y", "Copy the column name, or \"table\".\"column\"."),
+            H::Blank,
+            H::Text(
+                "Keys differ per database. DuckDB, SQLite and Turso set foreign keys (and SQLite and Turso primary keys) only when the table is created, so use the form for them. ClickHouse has no foreign keys, and its primary key is the sort order: it doesn't reject duplicates. Trino and SurrealDB have no keys; SurrealDB tables are made with DEFINE TABLE in the editor.",
+            ),
+            H::Blank,
+            H::Text("Esc or an empty name cancels a prompt. Changes need the connection idle, so not while a query runs."),
+            H::Blank,
+            H::Text("On a connection row"),
+            H::Key("a  n", "Add a new connection."),
+            H::Key("e  r", "Edit the connection."),
+            H::Key("D", "Duplicate it."),
+            H::Key("d", "Delete it."),
+            H::Key("x", "Disconnect."),
+            H::Text("On folder rows, e and r go to the explorer and results like everywhere else. On object and column rows, r renames."),
+        ],
+    },
+    HelpSection {
+        title: "Query editor",
+        lines: &[
+            H::Text("Type SQL here. Several statements separated by ; can run together."),
+            H::Text(
+                "The editor works like vim. If you'd rather it always typed, turn vim mode off with space u v: then esc and jj don't change mode, ctrl+enter or F5 runs, and alt+e or alt+r leaves the editor. The vim keys below apply only while vim mode is on.",
+            ),
+            H::Blank,
+            H::Text("Run"),
+            H::Key("enter", "Run the whole editor (normal mode)."),
+            H::Key("ctrl+enter  alt+enter  F5", "Run the whole editor, from any mode."),
+            H::Key("gs  space c s", "Run only the statement under the cursor."),
+            H::Key("gr  space c r", "Run the whole editor. In visual mode gr runs the selection."),
+            H::Key("enter in visual", "Run the selected text."),
+            H::Key("esc  space c x", "Cancel the running query. esc works outside insert mode."),
+            H::Text("A script with several statements gets one result tab per statement."),
+            H::Blank,
+            H::Text("Format"),
+            H::Key("cmd+enter  space c f", "Format the query. cmd+enter needs a terminal with the kitty keyboard protocol."),
+            H::Blank,
+            H::Text("Enter insert mode"),
+            H::Key("i  a", "Insert before or after the cursor."),
+            H::Key("I  A", "Insert at the start of the line (first non-blank) or at its end."),
+            H::Key("o  O", "Open a new line below or above."),
+            H::Key("s", "Delete the character and insert."),
+            H::Key("C", "Delete to the end of the line and insert."),
+            H::Key("esc  jj", "Back to normal mode. Type jj quickly, within 0.3 seconds."),
+            H::Key("v  V", "Visual mode, by character or by line."),
+            H::Blank,
+            H::Text("Move (normal and visual mode)"),
+            H::Key("h  j  k  l", "Left, down, up, right. Arrow keys work too."),
+            H::Key("w  b  e", "Next word, previous word, end of word. W B E do the same."),
+            H::Key("0  ^  $", "Start of line, first non-blank, end of line. Home and End work too."),
+            H::Key("gg  G", "First or last line."),
+            H::Key("{  }", "Previous or next paragraph."),
+            H::Key("f  t <char>", "Jump to the next <char> on the line (f) or just before it (t)."),
+            H::Key("F  T <char>", "The same, backwards."),
+            H::Key(";  ,", "Repeat the last f/t/F/T, forwards or backwards."),
+            H::Blank,
+            H::Text("Edit (normal mode)"),
+            H::Key("x  X", "Delete the character under or before the cursor."),
+            H::Key("D", "Delete to the end of the line."),
+            H::Key("r <char>", "Replace one character."),
+            H::Key("~", "Switch the case of one character."),
+            H::Key("J", "Join the next line onto this one."),
+            H::Key("p  P", "Paste after or before the cursor."),
+            H::Key("u  ctrl+z", "Undo."),
+            H::Key("ctrl+r  ctrl+y", "Redo."),
+            H::Key(">>  <<", "Indent or unindent the line by two spaces."),
+            H::Key("gcc", "Comment or uncomment the line with --."),
+            H::Blank,
+            H::Text(
+                "Operators: d deletes, c changes (deletes, then insert mode), y copies to the clipboard. Follow one with a motion or a text object. Text objects only look at the current line.",
+            ),
+            H::Key("dd  cc  yy", "The whole line."),
+            H::Key("dw  cw  de  d$", "Up to a motion: w b e W B E 0 ^ $ h l { }."),
+            H::Key("dj  dk  dG", "This line and the next, this line and the previous, or to the end."),
+            H::Key("dt,  cf;  dF(", "Up to, or up to and including, a character."),
+            H::Key("diw  daw", "The word, or the word with the spaces after it. iW and aW too."),
+            H::Key("di(  da(", "Inside or around ( ). ib, i[ and i{ (or iB) work too."),
+            H::Key("di\"  di'  di`", "Inside or around quotes."),
+            H::Blank,
+            H::Text("Visual mode"),
+            H::Key("y", "Copy the selection."),
+            H::Key("d  x", "Delete the selection."),
+            H::Key("c", "Change the selection."),
+            H::Key(">  <", "Indent or unindent the selected lines."),
+            H::Key("gc", "Comment or uncomment the selected lines."),
+            H::Key("enter", "Run the selection."),
+            H::Key("esc  ctrl+c", "Leave visual mode. v and V switch between character and line selection, or leave."),
+            H::Blank,
+            H::Text("Autocomplete (insert mode)"),
+            H::Text("After two letters, a list of tables, columns, functions and SQL keywords opens. After table. it lists that table's columns."),
+            H::Key("tab", "Accept the highlighted item."),
+            H::Key("ctrl+j/k  ↓  ↑", "Choose an item. ctrl+n/p work too."),
+            H::Key("esc", "Close the list."),
+            H::Key("ctrl+a", "Select all."),
+            H::Key("ctrl+c  ctrl+v", "Copy the selection, or paste, with the system clipboard."),
+            H::Blank,
+            H::Text("Live templates (DataGrip's): type the abbreviation, then tab. They also show in the autocomplete list."),
+            H::Key("sel", "select * from table;  the cursor goes to the table, with your tables listed."),
+            H::Key("selw  selc", "select * / select count(*) from table alias where alias. ; the alias is typed once, used twice."),
+            H::Key("lim  top", "select the first 100 rows (top on SQL Server, limit elsewhere)."),
+            H::Key("ins  upd  del", "insert (the table's columns are filled in), update, delete."),
+            H::Key("tab  view  col", "create table, create view, a column definition."),
+            H::Key("joinab", "select * from a join b on ..."),
+            H::Key("tab  enter", "While filling one in: take this field and go to the next; past the last, the cursor goes to the end."),
+            H::Key("shift+tab", "Back to the previous field. Esc stops filling in."),
+            H::Text("A field's default (100, new_table, int) is selected, so typing replaces it."),
+            H::Key("t.from", "Postfix, then tab: select | from t. t.cfrom lists every column, t.afrom every column with an alias."),
+            H::Blank,
+            H::Text("Search"),
+            H::Key("/", "Search the editor. The pattern is a regular expression."),
+            H::Key("n  N", "Next or previous match."),
+            H::Key("*", "Search for the word under the cursor."),
+            H::Blank,
+            H::Text("History and saved queries (kept per connection)"),
+            H::Key("backspace  space f r", "Query history. Every query that ran without an error, starred ones first, then newest first."),
+            H::Text("In the history list: enter loads the query, / filters, * stars it, d deletes it, j/k move, q or esc closes."),
+            H::Key("ctrl+s  space c w  :w", "Save the query. The first time it asks for a name."),
+            H::Key("space c W", "Save under a new name."),
+            H::Key("space f s  space s s", "Saved queries. enter loads, / filters, d deletes."),
+            H::Key("space f n", "Start a new empty query."),
+            H::Key("space o", "Edit the query in $VISUAL, $EDITOR or nvim. Save and quit there to bring it back."),
+        ],
+    },
+    HelpSection {
+        title: "Results",
+        lines: &[
+            H::Text("Results show as a grid. Each column shows its name and, below it, its type. Numbers are right-aligned."),
+            H::Blank,
+            H::Text("Move"),
+            H::Key("h  j  k  l", "Move between cells. Arrow keys work too."),
+            H::Key("w  b", "Next or previous column."),
+            H::Key("0  ^  $", "First or last column."),
+            H::Key("gg  G", "First or last row. Home and End work too."),
+            H::Key("ctrl+d  ctrl+u", "Half a page down or up."),
+            H::Key("ctrl+f  ctrl+b", "A page down or up. PageDown and PageUp work too."),
+            H::Key("f  F", "Jump to a column by fuzzy name."),
+            H::Blank,
+            H::Text("Result tabs, when a script ran several statements"),
+            H::Key("H  L  [  ]", "Previous or next result tab."),
+            H::Key("tab  shift+tab", "Next or previous result tab. With one result, they change pane."),
+            H::Blank,
+            H::Text("Look at the data"),
+            H::Key("/  space /", "Filter rows. A row stays if any cell contains the text. Enter keeps the filter, esc clears it."),
+            H::Key("s", "Sort by the current column. Press again to reverse."),
+            H::Key("S", "Remove the sort."),
+            H::Key("v  V  enter", "View the whole cell. There, y copies it and q or esc closes."),
+            H::Key("x", "Clear the error first, then the results."),
+            H::Blank,
+            H::Text("Copy and export"),
+            H::Key("yc", "Copy the cell."),
+            H::Key("yy", "Copy the row, tab separated."),
+            H::Key("ya", "Copy the visible rows with the headers, tab separated."),
+            H::Key("yf c  yf j  yf m", "Copy the visible rows as CSV, JSON or Markdown."),
+            H::Key("ye  space x", "Export to a file. See Import and export."),
+            H::Blank,
+            H::Text("Edit data"),
+            H::Text(
+                "These keys write SQL into the editor for you to check. Nothing changes until you run it. sqlterm takes the table from the FROM of the query. It matches the row on the primary key when the result has it, else on every column.",
+            ),
+            H::Key("u", "UPDATE the current cell. Primary key columns can't be edited this way."),
+            H::Key("d", "DELETE the current row."),
+            H::Key("i", "INSERT a new row with the same columns."),
+            H::Blank,
+            H::Text("Cell colours by type"),
+            H::Key("integers", "Blue."),
+            H::Key("floats", "Light blue."),
+            H::Key("decimals, amounts", "Green."),
+            H::Key("negative numbers", "Red."),
+            H::Key("booleans", "Green for true, red for false."),
+            H::Key("dates, times", "Gold."),
+            H::Key("intervals", "Orange."),
+            H::Key("uuids", "Purple."),
+            H::Key("json, lists", "Pale green."),
+            H::Key("binary", "Dark grey."),
+            H::Key("NULL", "Dark grey italic."),
+            H::Key("text", "Default colour."),
+        ],
+    },
+    HelpSection {
+        title: "Import and export",
+        lines: &[
+            H::Text("Import"),
+            H::Text("Importing needs a DuckDB connection. Each file becomes a new table."),
+            H::Text(
+                "Drop one or more files onto the sqlterm window. Terminals like Warp type the dropped path instead of pasting it, and sqlterm reads that too. sqlterm asks for a table name for each file, suggested from the file name. Press enter to accept each one. esc cancels the whole import. Dropped paths that aren't data files are skipped.",
+            ),
+            H::Key("space d i", "Type or paste the path of a file to import. Several paths separated by spaces work too."),
+            H::Text("Formats: CSV, TSV, Parquet, JSON, NDJSON (.ndjson or .jsonl) and Excel (.xlsx), also with .gz at the end. Files must be on this machine."),
+            H::Text("To query a data file without importing it, open it as a connection. See Connections."),
+            H::Blank,
+            H::Text("Export"),
+            H::Key("space x  ye", "Export the results, then press the format key."),
+            H::Text("Formats: c CSV, t TSV, p Parquet, j JSON array, n NDJSON, x Excel, m Markdown."),
+            H::Text(
+                "sqlterm then asks for a path, filled in with the table name and the time, like orders-20261116-142501.parquet. A relative path is written in the folder you started sqlterm from.",
+            ),
+            H::Text(
+                "Export writes the rows you see, after the filter and the sort, with every column. Numbers, dates and booleans keep their type when every value in the column fits it.",
+            ),
+        ],
+    },
+    HelpSection {
+        title: "Leader menu",
+        lines: &[
+            H::Text("Press space outside insert mode. A menu shows the keys that can follow. esc closes it."),
+            H::Blank,
+            H::Key("space space", "Find an object by fuzzy name."),
+            H::Key("space e", "Show or focus the explorer. In the explorer, hide it."),
+            H::Key("space /", "Filter the result rows."),
+            H::Key("space ?", "Open this help."),
+            H::Key("space o", "Edit the query in $VISUAL, $EDITOR or nvim."),
+            H::Blank,
+            H::Text("+find"),
+            H::Key("space f f", "Find object."),
+            H::Key("space f r", "Recent queries (history)."),
+            H::Key("space f s", "Saved queries."),
+            H::Key("space f n", "New empty query."),
+            H::Key("space f c", "Connect: pick a connection by name."),
+            H::Blank,
+            H::Text("+code"),
+            H::Key("space c f", "Format the query."),
+            H::Key("space c r", "Run the query."),
+            H::Key("space c s", "Run the statement under the cursor."),
+            H::Key("space c w", "Save the query."),
+            H::Key("space c W", "Save the query under a new name."),
+            H::Key("space c x", "Cancel the running query."),
+            H::Blank,
+            H::Text("+database"),
+            H::Key("space d c", "Connect: pick a connection by name."),
+            H::Key("space d n", "New connection."),
+            H::Key("space d x", "Disconnect."),
+            H::Key("space d r", "Refresh the explorer."),
+            H::Key("space d i", "Import a data file (DuckDB only)."),
+            H::Blank,
+            H::Text("+search"),
+            H::Key("space s h", "Help pages, from the first page."),
+            H::Key("space s k", "Keymaps: this page."),
+            H::Key("space s s", "Saved queries."),
+            H::Key("space s r", "Filter the result rows."),
+            H::Blank,
+            H::Text("+windows"),
+            H::Key("space w h", "Go to the explorer."),
+            H::Key("space w l", "Go from the explorer to the query editor."),
+            H::Key("space w j", "Go from the query editor to the results."),
+            H::Key("space w k", "Go from the results to the query editor."),
+            H::Key("space w m", "Maximize the pane, or restore it."),
+            H::Key("space w e", "Show or hide the explorer."),
+            H::Blank,
+            H::Text("+export (results to a file)"),
+            H::Key("space x c", "CSV."),
+            H::Key("space x t", "TSV."),
+            H::Key("space x p", "Parquet."),
+            H::Key("space x j", "JSON array."),
+            H::Key("space x n", "NDJSON, one JSON object per line."),
+            H::Key("space x x", "Excel."),
+            H::Key("space x m", "Markdown table."),
+            H::Blank,
+            H::Text("+ui"),
+            H::Key("space u C", "Pick a colorscheme, with a live preview."),
+            H::Key("space u v", "Turn vim mode in the query editor off (it always types, like a plain text box) or back on."),
+            H::Key("space u k", "Keymaps: your mappings and every key you can map. Pick a key, press the new key you want for it."),
+            H::Blank,
+            H::Text("+quit"),
+            H::Key("space q q", "Quit."),
+        ],
+    },
+    HelpSection {
+        title: "Customize",
+        lines: &[
+            H::Text("Colorscheme"),
+            H::Key("space u C", "Pick a colorscheme. j/k preview it live, enter keeps it, esc goes back to the one you had."),
+            H::Key(":colorscheme name", "Switch directly, e.g. :colorscheme tokyo-night. :colo works too."),
+            H::Text(
+                "terminal (the default) uses your terminal's own colors. The others paint their own background: tokyo-night, catppuccin-mocha, rose-pine, rose-pine-moon, kanagawa, nord, gruvbox, dracula, everforest, monokai, solarized-dark, and the light catppuccin-latte, rose-pine-dawn, gruvbox-light and solarized-light. The choice is saved in settings.json.",
+            ),
+            H::Blank,
+            H::Text("Vim mode"),
+            H::Key(
+                "space u v",
+                "Turn vim mode in the query editor off or on. Off, the editor always types like a plain text box and the badge says EDIT. Saved in settings.json.",
+            ),
+            H::Text("With vim mode off, space types a space in the editor, so press alt+e first to reach the leader menu."),
+            H::Blank,
+            H::Text("Keymaps"),
+            H::Key(
+                "space u k",
+                "Your mappings and every built-in key you can map. Type to filter, enter on a key, then press the new key you want for it. ctrl+x removes one of yours.",
+            ),
+            H::Text(
+                "A mapping works like vim's noremap: the new key does what the built-in keys it stands for do, and the old key keeps working. Mappings are saved in keymaps.json, which you can also edit:",
+            ),
+            H::Text("  {\"normal\": {\"H\": \"^\", \"L\": \"$\"}, \"global\": {\"<C-p>\": \"<leader>dc\"}}"),
+            H::Key(
+                "contexts",
+                "global, explorer, results, and the editor's normal, insert and visual modes. A mapping for the current pane or mode wins over a global one; global mappings don't apply while you type in insert mode.",
+            ),
+            H::Key(
+                "notation",
+                "Vim's: a letter or symbol, <C-x> ctrl, <A-x> alt, <S-Tab>, <D-CR> cmd, <CR> <Esc> <Tab> <BS> <Del> <Space> <Up> <F5>, <leader> for space, <lt> for <. The right side can be several keys: \"ihi<Esc>\".",
+            ),
+            H::Text(
+                "The key you map must be one key (with modifiers), not a sequence like gx. ctrl+q always quits. A mistake in keymaps.json shows at the bottom when sqlterm starts; the rest still loads.",
+            ),
+        ],
+    },
+    HelpSection {
+        title: "Commands and files",
+        lines: &[
+            H::Text("Press : outside insert mode to type a command, then enter."),
+            H::Key(":q  :q!  :qa  :quit", "Quit. :qa! works too."),
+            H::Key(":w", "Save the query."),
+            H::Key(":wq", "Save the query and quit."),
+            H::Key(":help  :h", "Open this help."),
+            H::Blank,
+            H::Text("Shell usage"),
+            H::Key("sqlterm", "Start with your saved connections."),
+            H::Key("sqlterm <name|url|file>", "Start connected to a saved connection, URL or file."),
+            H::Key("sqlterm <target> -e \"SQL\"", "Run SQL, print the result and exit."),
+            H::Key("sqlterm add <name> <url>", "Save a connection."),
+            H::Key("sqlterm rm <name>", "Delete a saved connection."),
+            H::Key("sqlterm list", "Print the saved connections."),
+            H::Key("sqlterm -h", "Print the usage."),
+            H::Blank,
+            H::Text("Files sqlterm writes"),
+            H::Text(
+                "These live in the sqlterm config folder: ~/Library/Application Support/sqlterm/ on macOS, ~/.config/sqlterm/ on Linux. Only your user can read them.",
+            ),
+            H::Key("connections.json", "Saved connections: name and URL. Passwords and tokens are in the OS keyring; the file has <keyring> in their place."),
+            H::Key("settings.json", "The colorscheme and whether vim mode is on."),
+            H::Key(
+                "keymaps.json",
+                "Your key mappings, by context (global, explorer, results, normal, insert, visual), in vim notation: {\"normal\": {\"H\": \"^\"}, \"global\": {\"<C-p>\": \"<leader>dc\"}}. A mapped key does what the keys it stands for do. space u k edits it for you.",
+            ),
+            H::Key("query_history.json", "The last 500 queries per connection, with stars."),
+            H::Key("saved_queries.json", "Saved queries per connection."),
+            H::Text("Exports go to the path you type. A relative path is written in the folder you started sqlterm from."),
+        ],
+    },
+];
+
+/// Width of the key column on a help page.
+const HELP_KEY_W: usize = 24;
+const KEYWORDS: &[&str] = &[
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "GROUP BY",
+    "ORDER BY",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "JOIN",
+    "LEFT JOIN",
+    "RIGHT JOIN",
+    "INNER JOIN",
+    "FULL JOIN",
+    "CROSS JOIN",
+    "ON",
+    "USING",
+    "AS",
+    "AND",
+    "OR",
+    "NOT",
+    "NULL",
+    "IS",
+    "IN",
+    "LIKE",
+    "ILIKE",
+    "BETWEEN",
+    "EXISTS",
+    "DISTINCT",
+    "INSERT INTO",
+    "VALUES",
+    "UPDATE",
+    "SET",
+    "DELETE FROM",
+    "CREATE TABLE",
+    "CREATE OR REPLACE TABLE",
+    "CREATE VIEW",
+    "DROP TABLE",
+    "ALTER TABLE",
+    "WITH",
+    "UNION",
+    "UNION ALL",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "COUNT",
+    "SUM",
+    "AVG",
+    "MIN",
+    "MAX",
+    "DESC",
+    "ASC",
+    "DESCRIBE",
+    "SUMMARIZE",
+    "PRAGMA",
+];
+
+pub fn run(conns: Vec<(String, String)>, target: Option<(String, String)>) -> Result<()> {
+    let mut app = App::new(conns);
+    app.settings = crate::load_settings();
+    if !app.settings.vim {
+        app.mode = Mode::Insert;
+    }
+    let (keymap, problems) = crate::keymap::Keymap::load();
+    app.keymap = keymap;
+    if let Some(p) = problems.first() {
+        app.status = Err(format!("{p}{}", if problems.len() > 1 { format!(" (+{} more)", problems.len() - 1) } else { String::new() }));
+    }
+    if let Some((name, url)) = target {
+        let i = app.conns.iter().position(|c| c.name == name).unwrap_or_else(|| {
+            // Show just the file name for paths opened from the command line.
+            let short = std::path::Path::new(&name).file_name().map_or(name.clone(), |f| f.to_string_lossy().into_owned());
+            app.conns.push(Conn { name: if url.contains("://") { name } else { short }, url, saved: false });
+            app.conns.len() - 1
+        });
+        app.connect(i);
+        anyhow::ensure!(app.db.is_some(), app.status.clone().unwrap_err());
+        app.pane = Pane::Query;
+    }
+    let mut terminal = ratatui::init();
+    // Terminals only report Cmd/Ctrl+Enter (and ctrl+h vs backspace) when the kitty keyboard protocol is on.
+    app.enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
+    if app.enhanced {
+        execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
+    }
+    // Terminals deliver a dropped file's path as a paste.
+    execute!(std::io::stdout(), EnableBracketedPaste)?;
+    let res = app.event_loop(&mut terminal);
+    if app.enhanced {
+        _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    if let Some(cancel) = app.running.and_then(|r| r.cancel) {
+        cancel();
+    }
+    res
+}
+
+fn err(e: anyhow::Error) -> Result<String, String> {
+    Err(db::error_text(&e).replace('\n', " "))
+}
+
+fn input(text: &str) -> TextArea<'static> {
+    let mut t = TextArea::new(vec![text.to_string()]);
+    t.move_cursor(CursorMove::End);
+    t.set_cursor_line_style(Style::new());
+    t
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn ago(ts: i64) -> String {
+    let d = now() - ts;
+    match d {
+        ..60 => "just now".into(),
+        60..3600 => format!("{}m ago", d / 60),
+        3600..86400 => format!("{}h ago", d / 3600),
+        _ => chrono::DateTime::from_timestamp(ts, 0).map_or(String::new(), |t| t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()),
+    }
+}
+
+/// Statements that change the catalog, after which the explorer reloads.
+fn is_ddl(sql: &str) -> bool {
+    let s = sql.to_lowercase();
+    ["create ", "drop ", "alter ", "rename ", "attach ", "detach "].iter().any(|k| s.contains(k)) || s.trim_start().starts_with("use ")
+}
+
+/// Case-insensitive subsequence match, like telescope's fuzzy finder.
+/// A connection name for `target` without its scheme or password.
+fn conn_name(target: &str) -> String {
+    let target = crate::secrets::strip(target).0;
+    let rest = target.split_once("://").map_or(target.as_str(), |(_, r)| r);
+    let rest = match rest.split_once('@') {
+        Some((user, host)) if !user.contains('/') => format!("{}@{host}", user.split(':').next().unwrap()),
+        _ => rest.to_string(),
+    };
+    // Drop secret query parameters (`?token=...`) and `password=...;` segments, keeping the others.
+    let rest = match rest.split_once('?') {
+        Some((base, query)) => {
+            let kept: Vec<&str> = query.split('&').filter(|kv| !kv.ends_with("=<keyring>")).collect();
+            if kept.is_empty() { base.to_string() } else { format!("{base}?{}", kept.join("&")) }
+        }
+        None => rest,
+    };
+    rest.split(';').filter(|seg| !seg.ends_with("=<keyring>")).collect::<Vec<_>>().join(";")
+}
+
+fn fuzzy(needle: &str, hay: &str) -> bool {
+    let mut hay = hay.chars().flat_map(char::to_lowercase);
+    needle.chars().flat_map(char::to_lowercase).all(|c| hay.any(|h| h == c))
+}
+
+fn regex_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl App {
+    fn new(conns: Vec<(String, String)>) -> App {
+        App {
+            conns: conns.into_iter().map(|(name, url)| Conn { name, url, saved: true }).collect(),
+            active: None,
+            db: None,
+            quote: '"',
+            dialect: db::Dialect::Standard,
+            snippet: None,
+            running: None,
+            settings: crate::Settings::default(),
+            keymap: crate::keymap::Keymap::default(),
+            found: vec![],
+            found_rx: None,
+            expanded: false,
+            objects: vec![],
+            open_folders: BTreeSet::new(),
+            databases: Default::default(),
+            databases_open: false,
+            all_columns: None,
+            tree_sel: 0,
+            tree_filter: String::new(),
+            tree_filtering: false,
+            editor: TextArea::default(),
+            editor_area: Rect::default(),
+            mode: Mode::Normal,
+            doc_name: None,
+            completion: None,
+            insert_j: None,
+            last_find: None,
+            results: vec![],
+            res_tab: 0,
+            res_rows: vec![],
+            res_sel: 0,
+            res_off: 0,
+            res_col: 0,
+            res_col_off: 0,
+            res_height: 10,
+            res_filter: String::new(),
+            res_filtering: false,
+            error: None,
+            sort: None,
+            pane: Pane::Explorer,
+            pending: None,
+            popup: None,
+            show_explorer: true,
+            maximized: false,
+            history: crate::load_history().unwrap_or_default(),
+            saved: crate::load_saved().unwrap_or_default(),
+            status: Ok(String::new()),
+            quit: false,
+            edit_external: false,
+            enhanced: false,
+            import_queue: VecDeque::new(),
+            import_plan: vec![],
+            help_height: 0,
+            reselect: None,
+        }
+    }
+}
+
+impl App {
+    fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        while !self.quit {
+            self.poll_query();
+            if let Some(rx) = &self.found_rx {
+                while let Ok(found) = rx.try_recv() {
+                    self.found.extend(found);
+                }
+            }
+            terminal.draw(|f| self.draw(f))?;
+            // Poll with a timeout so the running-query timer keeps ticking.
+            if event::poll(Duration::from_millis(100))? {
+                let mut batch = vec![event::read()?];
+                while event::poll(Duration::ZERO)? {
+                    batch.push(event::read()?);
+                }
+                // Terminals like Warp type a dropped file's path as keystrokes rather than a bracketed paste.
+                if let Some(text) = burst_text(&batch) {
+                    self.on_paste(text);
+                } else {
+                    for e in batch {
+                        match e {
+                            Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
+                            Event::Paste(text) => self.on_paste(text),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if std::mem::take(&mut self.edit_external) {
+                self.edit_in_editor(terminal);
+            }
+        }
+        Ok(())
+    }
+
+    fn edit_in_editor(&mut self, terminal: &mut DefaultTerminal) {
+        let path = std::env::temp_dir().join(format!("sqlterm-{}.sql", std::process::id()));
+        let before = self.editor.lines().join("\n");
+        if let Err(e) = std::fs::write(&path, &before) {
+            self.status = Err(format!("can't write {}: {e}", path.display()));
+            return;
+        }
+        let editor = ["VISUAL", "EDITOR"].iter().filter_map(|v| std::env::var(v).ok()).find(|v| !v.is_empty()).unwrap_or("nvim".into());
+        if self.enhanced {
+            _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+        }
+        _ = execute!(std::io::stdout(), DisableBracketedPaste);
+        ratatui::restore();
+        // Through the shell so $EDITOR values with arguments ("code --wait") work.
+        let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sqlterm").arg(&path).status();
+        *terminal = ratatui::init();
+        if self.enhanced {
+            _ = execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
+        }
+        _ = execute!(std::io::stdout(), EnableBracketedPaste);
+        _ = terminal.clear();
+        let after = match status {
+            Ok(s) if s.success() => std::fs::read_to_string(&path).map_err(|e| format!("can't read {}: {e}", path.display())),
+            Ok(s) => Err(format!("{editor} exited with {s}")),
+            Err(e) => Err(format!("can't run {editor}: {e}")),
+        };
+        _ = std::fs::remove_file(&path);
+        match after {
+            Ok(text) => {
+                // Editors add a trailing newline the query never had.
+                let text = text.strip_suffix('\n').unwrap_or(&text);
+                if text != before {
+                    // Replace through a selection so `u` undoes the edit.
+                    self.editor.select_all();
+                    self.editor.insert_str(text);
+                    self.status = Ok("query updated from editor".into());
+                }
+                self.editor.move_cursor(CursorMove::Jump(0, 0));
+                self.mode = Mode::Normal;
+                self.focus(Pane::Query);
+            }
+            Err(e) => self.status = Err(e),
+        }
+    }
+
+    // ---- connections ----
+
+    fn connect(&mut self, i: usize) {
+        match db::open_with_notes(&crate::secrets::load(&self.conns[i].name, &self.conns[i].url)) {
+            Ok((db, notes)) => self.adopt(i, db, &notes),
+            Err(e) => self.status = err(e),
+        }
+    }
+
+    /// Makes `db` the active connection. `notes` are startup problems (e.g. a failing ~/.duckdbrc line) shown instead of "connected".
+    fn adopt(&mut self, i: usize, db: Box<dyn Db>, notes: &[String]) {
+        self.quote = db.quote();
+        self.dialect = db.dialect();
+        self.db = Some(db);
+        self.active = Some(i);
+        self.expanded = true;
+        self.open_folders = BTreeSet::from([Kind::Table, Kind::View]);
+        if self.reload_objects() {
+            self.select_item(Item::Conn(i));
+            self.status = match notes {
+                [] => Ok(format!("connected to {}", self.conns[i].name)),
+                [note] => Err(note.clone()),
+                [note, rest @ ..] => Err(format!("{note} (+{} more)", rest.len())),
+            };
+        } else {
+            self.db = None;
+            self.active = None;
+        }
+    }
+
+    /// Re-reads the explorer objects. Returns false (with the error in the status bar) on failure.
+    fn reload_objects(&mut self) -> bool {
+        let Some(db) = self.db.as_mut() else { return false };
+        match db.objects() {
+            Ok(objs) => {
+                self.objects = objs.into_iter().map(|o| Node { kind: o.kind, schema: o.schema, name: o.name, columns: None, pk: vec![] }).collect();
+                self.all_columns = None;
+                self.databases = db.databases().unwrap_or_default();
+                self.tree_sel = self.tree_sel.min(self.tree_items().len().saturating_sub(1));
+                true
+            }
+            Err(e) => {
+                self.status = err(e);
+                false
+            }
+        }
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(i) = self.active.take() {
+            self.status = Ok(format!("disconnected from {}", self.conns[i].name));
+        }
+        self.db = None;
+        self.objects.clear();
+        self.all_columns = None;
+        self.databases = Default::default();
+        self.expanded = false;
+    }
+
+    fn refresh(&mut self) {
+        if self.idle_db().is_some() && self.reload_objects() {
+            self.status = Ok("refreshed".into());
+        }
+    }
+
+    /// The connection, unless it is busy running a query.
+    fn idle_db(&mut self) -> Option<&mut Box<dyn Db>> {
+        if self.db.is_none() {
+            self.status = Err(if self.running.is_some() { "busy: a query is running (esc to cancel)" } else { "not connected" }.into());
+        }
+        self.db.as_mut()
+    }
+
+    fn conn_name(&self) -> Option<String> {
+        self.active.map(|i| self.conns[i].name.clone())
+    }
+
+    fn save_conns(&mut self) {
+        let map = self.conns.iter().filter(|c| c.saved).map(|c| (c.name.clone(), c.url.clone())).collect();
+        if let Err(e) = crate::save(&map) {
+            self.status = err(e);
+        }
+    }
+
+    fn new_connection(&mut self) {
+        self.popup = Some(Popup::Prompt { input: input(""), name: None, editing: None });
+    }
+
+    // ---- query execution ----
+
+    /// Copies a table to another connection on the query thread, like a running query.
+    fn copy_to(&mut self, schema: String, table: String, conn: usize) {
+        if self.running.is_some() {
+            self.status = Err("a query is already running (esc to cancel)".into());
+            return;
+        }
+        let (Some(i), Some(mut db)) = (self.active, self.db.take()) else {
+            self.status = Err("not connected".into());
+            return;
+        };
+        let (url, name) = (crate::secrets::load(&self.conns[conn].name, &self.conns[conn].url), self.conns[conn].name.clone());
+        let label = format!("{COPY_LABEL} {schema}.{table} to {name}");
+        let (tx, rx) = mpsc::channel();
+        let sql = label.clone();
+        std::thread::spawn(move || {
+            let done = db::open_with_notes(&url).map(|(dst, _)| dst).and_then(|mut dst| db::copy_table(&mut *db, &schema, &table, &mut *dst));
+            let (tables, err) = match done {
+                Ok(n) => (vec![(label, Table::status(format!("copied {n} rows of {table} to {name}")))], None),
+                Err(e) => (vec![], Some(e)),
+            };
+            _ = tx.send((db, tables, err));
+        });
+        self.status = Ok(sql.replace(COPY_LABEL, "copying"));
+        self.running = Some(Running { rx, cancel: None, started: Instant::now(), sql, conn: i });
+    }
+
+    fn execute(&mut self, sql: Option<String>) {
+        let sql = sql.unwrap_or_else(|| self.editor.lines().join("\n"));
+        if sql.trim().is_empty() {
+            return;
+        }
+        if self.running.is_some() {
+            self.status = Err("a query is already running (esc to cancel)".into());
+            return;
+        }
+        let (Some(i), Some(mut db)) = (self.active, self.db.take()) else {
+            self.status = Err("not connected: pick a connection in the explorer or press space d c".into());
+            return;
+        };
+        let cancel = db.canceller();
+        let (tx, rx) = mpsc::channel();
+        let q = sql.clone();
+        std::thread::spawn(move || {
+            let (tables, err) = db::run_script(&mut *db, &q);
+            _ = tx.send((db, tables, err));
+        });
+        self.running = Some(Running { rx, cancel, started: Instant::now(), sql, conn: i });
+        self.status = Ok(String::new());
+    }
+
+    fn poll_query(&mut self) {
+        let Some(run) = &self.running else { return };
+        let (db, tables, err) = match run.rx.try_recv() {
+            Ok(done) => done,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let conn = self.running.take().unwrap().conn;
+                self.status = Err("query thread crashed; reconnecting".into());
+                self.connect(conn);
+                return;
+            }
+        };
+        let run = self.running.take().unwrap();
+        // The user may have disconnected or switched connections while it ran.
+        if self.active == Some(run.conn) && self.db.is_none() {
+            self.db = Some(db);
+        }
+        let elapsed = run.started.elapsed();
+        let (n, rows) = (tables.len(), tables.iter().map(|(_, t)| t.rows.len()).sum::<usize>());
+        // SQL Server's sp_rename and SELECT INTO don't look like DDL, so explorer changes reload regardless.
+        let reselect = self.reselect.take().filter(|_| err.is_none());
+        let ddl = reselect.is_some() || tables.iter().any(|(sql, _)| is_ddl(sql));
+        // A failed single statement keeps the previous result, as before scripts had tabs.
+        if n > 0 {
+            self.results = tables.into_iter().map(|(sql, table)| ResultSet { kinds: table.column_kinds(), sql, table }).collect();
+            self.select_tab(n - 1);
+        }
+        self.error = err.as_ref().map(db::error_text);
+        self.status = match (err, n) {
+            (Some(_), 0) => Err("query failed".into()),
+            (Some(_), n) => Err(format!("statement {} failed", n + 1)),
+            (None, 1) => Ok(format!("{rows} rows in {elapsed:.0?}")),
+            (None, n) => Ok(format!("{n} statements · {rows} rows in {elapsed:.0?}")),
+        };
+        if self.error.is_none() && !run.sql.starts_with(COPY_LABEL) {
+            self.remember(run.conn, run.sql.clone());
+        }
+        if ddl
+            && self.db.is_some()
+            && self.reload_objects()
+            && let Some((kind, name, column)) = reselect
+        {
+            self.reselect_object(kind, &name, column.as_deref());
+        }
+    }
+
+    /// Puts the explorer cursor on an object, or on one of its columns (expanding them), after a change reloaded the list.
+    fn reselect_object(&mut self, kind: Kind, name: &str, column: Option<&str>) {
+        let Some(t) = self.objects.iter().position(|o| o.kind == kind && o.name == name) else { return };
+        self.reveal(t);
+        let Some(column) = column else { return };
+        let (schema, table) = (self.objects[t].schema.clone(), self.objects[t].name.clone());
+        let Some(db) = self.db.as_mut() else { return };
+        match db.columns(&schema, &table) {
+            Ok(cols) => {
+                // An added column's name was typed unquoted, so the database may have folded its case.
+                let c = cols.iter().position(|(n, _)| n.eq_ignore_ascii_case(column.trim_matches('"')));
+                self.objects[t].pk = db.primary_key(&schema, &table).unwrap_or_default();
+                self.objects[t].columns = Some(cols);
+                if let Some(c) = c {
+                    self.select_item(Item::Column(t, c));
+                }
+            }
+            Err(e) => self.status = err(e),
+        }
+    }
+
+    fn cancel_query(&mut self) {
+        let Some(run) = &self.running else {
+            self.status = Ok("no query running".into());
+            return;
+        };
+        match &run.cancel {
+            Some(cancel) => {
+                cancel();
+                self.status = Ok("cancelling…".into());
+            }
+            None => {
+                // SQL Server: no cancel API, so abandon the busy connection and open a fresh one.
+                let conn = self.running.take().unwrap().conn;
+                self.connect(conn);
+                self.status = Ok("stopped waiting; reconnected".into());
+            }
+        }
+    }
+
+    fn remember(&mut self, conn: usize, sql: String) {
+        let h = self.history.entry(self.conns[conn].name.clone()).or_default();
+        let starred = h.iter().any(|e| e.sql == sql && e.starred);
+        h.retain(|e| e.sql != sql);
+        h.insert(0, HistoryEntry { sql, at: now(), starred });
+        h.truncate(500);
+        if let Err(e) = crate::save_history(&self.history) {
+            self.status = err(e);
+        }
+    }
+
+    /// The `;`-separated statement under the cursor.
+    fn statement_at_cursor(&self) -> String {
+        let (row, col) = self.editor.cursor();
+        let lines = self.editor.lines();
+        let offset: usize = lines[..row].iter().map(|l| l.chars().count() + 1).sum::<usize>() + col;
+        let stmts = db::split_statements(&lines.join("\n"));
+        stmts.into_iter().rev().find(|(start, _)| *start <= offset).map(|(_, s)| s).unwrap_or_default()
+    }
+
+    fn format_query(&mut self) {
+        let sql = self.editor.lines().join("\n");
+        if sql.trim().is_empty() {
+            return;
+        }
+        // Replace through a selection so the change lands on the undo stack.
+        self.editor.select_all();
+        self.editor.insert_str(format_sql(&sql));
+        self.editor.move_cursor(CursorMove::Jump(0, 0));
+        self.status = Ok("formatted".into());
+    }
+
+    fn set_query(&mut self, sql: &str) {
+        self.editor = TextArea::new(sql.lines().map(String::from).collect());
+        self.editor.move_cursor(CursorMove::Bottom);
+        self.editor.move_cursor(CursorMove::End);
+        self.mode = Mode::Normal;
+        self.completion = None;
+        self.snippet = None;
+    }
+
+    fn new_query(&mut self) {
+        self.set_query("");
+        self.doc_name = None;
+        self.focus(Pane::Query);
+    }
+
+    fn select_object(&mut self, t: usize) {
+        let node = &self.objects[t];
+        if !node.kind.is_relation() {
+            self.status = Err(format!("{} is not a table or view", node.name));
+            return;
+        }
+        let (schema, name) = (node.schema.clone(), node.name.clone());
+        let Some(db) = self.idle_db() else { return };
+        let sql = db.preview_sql(&schema, &name);
+        self.set_query(&sql);
+        self.doc_name = None;
+        self.execute(Some(sql));
+    }
+
+    fn summarize(&mut self, t: usize) {
+        let node = &self.objects[t];
+        if !node.kind.is_relation() {
+            self.status = Err(format!("{} is not a table or view", node.name));
+            return;
+        }
+        let sql = format!("SUMMARIZE {}.{}", db::ident(&node.schema), db::ident(&node.name));
+        self.set_query(&sql);
+        self.doc_name = None;
+        self.execute(Some(sql));
+    }
+
+    // ---- saved queries ----
+
+    fn save(&mut self) {
+        match self.doc_name.clone() {
+            Some(name) => self.save_doc(name),
+            None => self.popup = Some(Popup::SaveAs(input(""))),
+        }
+    }
+
+    fn save_doc(&mut self, name: String) {
+        let Some(conn) = self.conn_name() else {
+            self.status = Err("connect first: saved queries belong to a connection".into());
+            return;
+        };
+        let sql = self.editor.lines().join("\n");
+        if sql.trim().is_empty() {
+            self.status = Err("there is no query to save".into());
+            return;
+        }
+        self.saved.entry(conn).or_default().insert(name.clone(), sql);
+        self.status = match crate::save_saved(&self.saved) {
+            Ok(()) => Ok(format!("saved as {name}")),
+            Err(e) => err(e),
+        };
+        self.doc_name = Some(name);
+    }
+
+    fn query_items(&self, library: bool, filter: &str) -> Vec<QItem> {
+        let Some(conn) = self.conn_name() else { return vec![] };
+        let mut items: Vec<QItem> = if library {
+            let saved = self.saved.get(&conn);
+            saved.into_iter().flatten().map(|(name, sql)| QItem { key: name.clone(), label: name.clone(), sql: sql.clone() }).collect()
+        } else {
+            let mut h: Vec<&HistoryEntry> = self.history.get(&conn).into_iter().flatten().collect();
+            h.sort_by_key(|e| !e.starred); // stable: starred first, then most recent
+            h.into_iter()
+                .map(|e| QItem { key: e.sql.clone(), label: format!("{} {:>9}", if e.starred { "★" } else { " " }, ago(e.at)), sql: e.sql.clone() })
+                .collect()
+        };
+        let needle = filter.to_lowercase();
+        items.retain(|q| q.sql.to_lowercase().contains(&needle) || q.label.to_lowercase().contains(&needle));
+        items
+    }
+
+    fn open_queries(&mut self, library: bool) {
+        if self.active.is_none() {
+            self.status = Err("connect first: history and saved queries belong to a connection".into());
+        } else if self.query_items(library, "").is_empty() {
+            self.status = Ok(if library { "no saved queries yet (ctrl+s or space c w saves the editor)" } else { "no history for this connection yet" }.into());
+        } else {
+            self.popup = Some(Popup::Queries { library, sel: 0, filter: String::new(), filtering: false });
+        }
+    }
+
+    fn open_finder(&mut self) {
+        if self.active.is_none() {
+            self.status = Err("connect first".into());
+        } else {
+            self.popup = Some(Popup::Finder { input: input(""), sel: 0 });
+        }
+    }
+
+    fn finder_matches(&self, needle: &str) -> Vec<usize> {
+        (0..self.objects.len()).filter(|&t| fuzzy(needle, &self.objects[t].name)).take(200).collect()
+    }
+
+    // ---- clipboard ----
+
+    fn copy(&mut self, text: String) {
+        let n = text.chars().count();
+        // One register like LazyVim's clipboard=unnamedplus: `p` in the editor pastes what `y` copied anywhere.
+        self.editor.set_yank_text(text.clone());
+        self.status = match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+            Ok(()) => Ok(format!("copied {n} chars")),
+            Err(e) => Err(format!("clipboard: {e}")),
+        };
+    }
+
+    fn paste_system(&mut self) {
+        match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            Ok(t) => _ = self.editor.insert_str(t),
+            Err(e) => self.status = Err(format!("clipboard: {e}")),
+        }
+    }
+
+    // ---- keys ----
+
+    fn on_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('q') {
+            self.quit = true;
+            return;
+        }
+        if let Some(p) = self.popup.take() {
+            return self.on_popup(p, key);
+        }
+        // Your mappings, like vim's noremap: the keys they stand for skip the mappings.
+        if !self.tree_filtering
+            && !self.res_filtering
+            && self.pending.is_none()
+            && let Some(keys) = self.keymap.lookup(self.key_context(), &key).map(<[KeyEvent]>::to_vec)
+        {
+            return keys.into_iter().for_each(|k| self.on_builtin_key(k));
+        }
+        self.on_builtin_key(key);
+    }
+
+    fn on_builtin_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(p) = self.popup.take() {
+            return self.on_popup(p, key);
+        }
+        if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SUPER) {
+            return self.format_query();
+        }
+        if key.code == KeyCode::F(5) || (key.code == KeyCode::Enter && key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)) {
+            return self.execute(None);
+        }
+        if ctrl && key.code == KeyCode::Char('s') {
+            return self.save();
+        }
+        // Alt+e/q/r jump panes from any mode, including insert.
+        if key.modifiers.contains(KeyModifiers::ALT)
+            && let KeyCode::Char(c @ ('e' | 'q' | 'r')) = key.code
+        {
+            (self.tree_filtering, self.res_filtering, self.pending) = (false, false, None);
+            return self.focus([Pane::Explorer, Pane::Query, Pane::Results]["eqr".find(c).unwrap()]);
+        }
+        if self.tree_filtering || self.res_filtering {
+            return self.on_filter(key);
+        }
+        if let Some(p) = self.pending.take() {
+            return self.on_pending(p, key);
+        }
+        // LazyVim window moves; insert mode keeps ctrl keys for editing, like vim.
+        if ctrl && self.mode != Mode::Insert {
+            match key.code {
+                KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l')) => return self.move_window(c),
+                KeyCode::Char('w') => return self.pending = Some(Pending::Window),
+                _ => {}
+            }
+        }
+        let consumed = match self.pane {
+            Pane::Explorer => self.on_explorer(key),
+            Pane::Query => self.on_query(key),
+            Pane::Results => self.on_results(key),
+        };
+        if !consumed {
+            self.on_global(key);
+        }
+    }
+
+    fn focus(&mut self, pane: Pane) {
+        if self.pane == Pane::Query && pane != Pane::Query {
+            self.editor.cancel_selection();
+            self.mode = Mode::Normal;
+            self.completion = None;
+            self.snippet = None;
+        }
+        if pane == Pane::Explorer {
+            self.show_explorer = true;
+        }
+        self.pane = pane;
+    }
+
+    /// Spatial pane moves: explorer is left, query top-right, results bottom-right.
+    fn move_window(&mut self, dir: char) {
+        let to = match (dir, self.pane) {
+            ('h', Pane::Query | Pane::Results) => Pane::Explorer,
+            ('l', Pane::Explorer) => Pane::Query,
+            ('j', Pane::Query) => Pane::Results,
+            ('k', Pane::Results) => Pane::Query,
+            _ => return,
+        };
+        self.focus(to);
+    }
+
+    fn toggle_explorer(&mut self) {
+        if self.pane == Pane::Explorer {
+            self.show_explorer = false;
+            self.focus(Pane::Query);
+        } else {
+            self.focus(Pane::Explorer);
+        }
+    }
+
+    fn on_global(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char(' ') => self.pending = Some(Pending::Leader),
+            KeyCode::Char('e') => self.focus(Pane::Explorer),
+            KeyCode::Char('q') => self.focus(Pane::Query),
+            KeyCode::Char('r') => self.focus(Pane::Results),
+            KeyCode::Char('?') => {
+                let section = match self.pane {
+                    Pane::Explorer => 2,
+                    Pane::Query => 3,
+                    Pane::Results => 4,
+                };
+                self.popup = Some(Popup::Help { section, scroll: 0 });
+            }
+            KeyCode::Char(':') => self.popup = Some(Popup::Command(input(""))),
+            KeyCode::Tab | KeyCode::BackTab => {
+                let mut order = vec![Pane::Query, Pane::Results];
+                if self.show_explorer {
+                    order.insert(0, Pane::Explorer);
+                }
+                let i = order.iter().position(|p| *p == self.pane).unwrap_or(0);
+                let n = order.len();
+                self.focus(order[if key.code == KeyCode::Tab { (i + 1) % n } else { (i + n - 1) % n }]);
+            }
+            KeyCode::Esc if self.running.is_some() => self.cancel_query(),
+            KeyCode::Esc => self.status = Ok(String::new()),
+            _ => {}
+        }
+    }
+
+    fn on_pending(&mut self, p: Pending, key: KeyEvent) {
+        let c = match key.code {
+            KeyCode::Char(c) => c,
+            KeyCode::Esc => return,
+            _ => return,
+        };
+        match p {
+            Pending::Leader => match c {
+                ' ' => self.open_finder(),
+                'e' => self.toggle_explorer(),
+                '/' => {
+                    self.focus(Pane::Results);
+                    self.res_filtering = true;
+                }
+                '?' => self.popup = Some(Popup::Help { section: 0, scroll: 0 }),
+                'o' => self.edit_external = true,
+                'f' | 'c' | 'd' | 's' | 'w' | 'x' | 'u' | 'q' => self.pending = Some(Pending::Group(c)),
+                _ => {}
+            },
+            Pending::Group(g) => match (g, c) {
+                ('f', 'f') => self.open_finder(),
+                ('f' | 's', 'r') if g == 'f' => self.open_queries(false),
+                ('f' | 's', 's') => self.open_queries(true),
+                ('f', 'n') => self.new_query(),
+                ('f' | 'd', 'c') => self.open_picker(),
+                ('u', 'C') => self.popup = Some(Popup::Themes { sel: theme::index(), before: theme::index() }),
+                ('u', 'v') => self.toggle_vim(),
+                ('u', 'k') => self.popup = Some(Popup::Keymaps { input: input(""), sel: 0, capture: None }),
+                ('c', 'f') => self.format_query(),
+                ('c', 'r') => self.execute(None),
+                ('c', 's') => self.execute(Some(self.statement_at_cursor())),
+                ('c', 'w') => self.save(),
+                ('c', 'W') => self.popup = Some(Popup::SaveAs(input(self.doc_name.as_deref().unwrap_or("")))),
+                ('c', 'x') => self.cancel_query(),
+                ('d', 'n') => self.new_connection(),
+                ('d', 'x') => self.disconnect(),
+                ('d', 'r') => self.refresh(),
+                ('d', 'i') if self.can_import() => self.popup = Some(Popup::ImportPath(input(""))),
+                ('x', _) => self.open_export(c),
+                ('s', 'h') => self.popup = Some(Popup::Help { section: 0, scroll: 0 }),
+                ('s', 'k') => self.popup = Some(Popup::Help { section: 6, scroll: 0 }),
+                ('s', 'r') => {
+                    self.focus(Pane::Results);
+                    self.res_filtering = true;
+                }
+                ('w', 'h' | 'j' | 'k' | 'l') => self.move_window(c),
+                ('w', 'm') => self.maximized = !self.maximized,
+                ('w', 'e') => self.toggle_explorer(),
+                ('q', 'q') => self.quit = true,
+                _ => {}
+            },
+            Pending::Window => match c {
+                'h' | 'j' | 'k' | 'l' => self.move_window(c),
+                'w' => self.on_global(KeyEvent::from(KeyCode::Tab)),
+                'o' => self.maximized = !self.maximized,
+                _ => {}
+            },
+            Pending::G => match c {
+                'g' => self.editor.move_cursor(CursorMove::Top),
+                'c' if self.editor.is_selecting() => self.comment_selection(),
+                'c' => self.pending = Some(Pending::Gc),
+                'r' => self.execute(self.selected_text()),
+                's' => self.execute(Some(self.statement_at_cursor())),
+                _ => {}
+            },
+            Pending::Gc if c == 'c' => {
+                let row = self.editor.cursor().0;
+                rewrite_lines(&mut self.editor, |l| toggle_comment(&mut l[row..=row]));
+            }
+            Pending::Gc => {}
+            Pending::Op(op) => self.on_operator(op, key),
+            Pending::Object(op, around) => {
+                let (row, col) = self.editor.cursor();
+                let line: Vec<char> = self.editor.lines()[row].chars().collect();
+                if let Some((s, e)) = text_object(&line, col, c, around) {
+                    self.editor.move_cursor(CursorMove::Jump(row as u16, s as u16));
+                    self.editor.start_selection();
+                    self.editor.move_cursor(CursorMove::Jump(row as u16, e as u16));
+                    self.apply_op(op);
+                }
+            }
+            Pending::Find(kind, op) => {
+                self.last_find = Some((kind, c));
+                self.find(kind, c, op);
+            }
+            Pending::Replace => {
+                let e = &mut self.editor;
+                let (row, col) = e.cursor();
+                if col < e.lines()[row].chars().count() {
+                    e.delete_next_char();
+                    e.insert_char(c);
+                    e.move_cursor(CursorMove::Back);
+                }
+            }
+            Pending::Indent(right) if c == if right { '>' } else { '<' } => {
+                let row = self.editor.cursor().0;
+                rewrite_lines(&mut self.editor, |l| indent(&mut l[row..=row], right));
+            }
+            Pending::Indent(_) => {}
+            Pending::ResultsG => {
+                if c == 'g' {
+                    self.res_sel = 0;
+                }
+            }
+            Pending::ResultsY => {
+                let Some(&r) = self.res_rows.get(self.res_sel) else { return };
+                let t = self.table();
+                let row = &t.rows[r];
+                let text = match c {
+                    'c' => row.get(self.res_col).cloned().unwrap_or_default(),
+                    'y' => row.join("\t"),
+                    'a' => std::iter::once(&t.headers).chain(self.res_rows.iter().map(|&i| &t.rows[i])).map(|r| r.join("\t")).collect::<Vec<_>>().join("\n"),
+                    'f' => return self.pending = Some(Pending::ResultsYF),
+                    'e' => return self.pending = Some(Pending::Group('x')),
+                    _ => return,
+                };
+                self.copy(text);
+            }
+            Pending::ResultsYF => {
+                if let Some(text) = self.export_text(c) {
+                    self.copy(text);
+                }
+            }
+        }
+    }
+
+    fn on_filter(&mut self, key: KeyEvent) {
+        let tree = self.tree_filtering;
+        let filter = if tree { &mut self.tree_filter } else { &mut self.res_filter };
+        match key.code {
+            KeyCode::Char(c) => filter.push(c),
+            KeyCode::Backspace => _ = filter.pop(),
+            KeyCode::Enter => (self.tree_filtering, self.res_filtering) = (false, false),
+            KeyCode::Esc => {
+                filter.clear();
+                (self.tree_filtering, self.res_filtering) = (false, false);
+            }
+            _ => return,
+        }
+        if tree {
+            self.tree_sel = self.tree_items().iter().position(|it| matches!(it, Item::Obj(_))).unwrap_or(0);
+        } else {
+            self.apply_res_filter();
+        }
+    }
+
+    // ---- explorer ----
+
+    fn tree_items(&self) -> Vec<Item> {
+        let needle = self.tree_filter.to_lowercase();
+        let mut out = vec![];
+        for i in 0..self.conns.len() {
+            out.push(Item::Conn(i));
+            if self.active != Some(i) || !(self.expanded || !needle.is_empty()) {
+                continue;
+            }
+            if !self.databases.0.is_empty() && needle.is_empty() {
+                out.push(Item::Databases);
+                if self.databases_open {
+                    out.extend((0..self.databases.0.len()).map(Item::Database));
+                }
+            }
+            for kind in Kind::ALL {
+                let objs: Vec<usize> =
+                    (0..self.objects.len()).filter(|&t| self.objects[t].kind == kind && self.objects[t].name.to_lowercase().contains(&needle)).collect();
+                // Tables shows even when empty: a on it opens the new-table form.
+                if objs.is_empty() && !(kind == Kind::Table && needle.is_empty()) {
+                    continue;
+                }
+                out.push(Item::Folder(kind));
+                if !self.open_folders.contains(&kind) && needle.is_empty() {
+                    continue;
+                }
+                for t in objs {
+                    out.push(Item::Obj(t));
+                    out.extend((0..self.objects[t].columns.as_ref().map_or(0, Vec::len)).map(|c| Item::Column(t, c)));
+                }
+            }
+        }
+        out
+    }
+
+    fn select_item(&mut self, item: Item) {
+        self.tree_sel = self.tree_items().iter().position(|it| *it == item).unwrap_or(0);
+    }
+
+    /// Opens the path to an object and puts the explorer cursor on it.
+    fn reveal(&mut self, t: usize) {
+        self.expanded = true;
+        self.tree_filter.clear();
+        self.open_folders.insert(self.objects[t].kind);
+        self.select_item(Item::Obj(t));
+        self.focus(Pane::Explorer);
+    }
+
+    fn on_explorer(&mut self, key: KeyEvent) -> bool {
+        // Explorer keys are plain letters; ctrl+d must not open the delete prompt.
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        let items = self.tree_items();
+        let item = items.get(self.tree_sel).copied();
+        if let Some(it @ (Item::Obj(_) | Item::Column(..) | Item::Folder(Kind::Table))) = item
+            && self.on_object_key(it, key)
+        {
+            return true;
+        }
+        if let Some(it @ (Item::Databases | Item::Database(_))) = item
+            && self.on_database_key(it, key)
+        {
+            return true;
+        }
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.tree_sel = (self.tree_sel + 1).min(items.len().saturating_sub(1)),
+            KeyCode::Char('k') | KeyCode::Up => self.tree_sel = self.tree_sel.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => self.tree_sel = 0,
+            KeyCode::Char('G') | KeyCode::End => self.tree_sel = items.len().saturating_sub(1),
+            KeyCode::Char('n' | 'a') => self.new_connection(),
+            KeyCode::Char('/') => self.tree_filtering = true,
+            KeyCode::Char('f' | 'R') => self.refresh(),
+            KeyCode::Char('x') => self.disconnect(),
+            KeyCode::Char('z') => {
+                self.objects.iter_mut().for_each(|n| n.columns = None);
+                self.open_folders.clear();
+                self.expanded = false;
+                if let Some(i) = self.active {
+                    self.select_item(Item::Conn(i));
+                }
+            }
+            KeyCode::Esc if !self.tree_filter.is_empty() => self.tree_filter.clear(),
+            _ => {
+                let Some(item) = item else { return false };
+                return self.on_tree_item(item, key);
+            }
+        }
+        true
+    }
+
+    fn on_tree_item(&mut self, item: Item, key: KeyEvent) -> bool {
+        let open = matches!(key.code, KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right);
+        let expand = matches!(key.code, KeyCode::Char('l') | KeyCode::Right);
+        let close = matches!(key.code, KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace);
+        match item {
+            Item::Conn(i) if open => {
+                if self.active == Some(i) {
+                    self.expanded = !self.expanded;
+                } else {
+                    self.disconnect();
+                    self.connect(i);
+                }
+            }
+            Item::Conn(i) if close && self.active == Some(i) => self.expanded = false,
+            Item::Conn(i) if matches!(key.code, KeyCode::Char('e' | 'r')) => {
+                self.popup = Some(Popup::Prompt { input: input(&self.conns[i].name), name: None, editing: Some(i) });
+            }
+            Item::Conn(i) if matches!(key.code, KeyCode::Char('d') | KeyCode::Delete) => {
+                let message = format!("Delete connection {}? (y/n)", self.conns[i].name);
+                self.popup = Some(Popup::Confirm { message, action: ConfirmAction::DeleteConnection(i) });
+            }
+            Item::Conn(i) if key.code == KeyCode::Char('D') => {
+                let c = &self.conns[i];
+                let name = (2..).map(|n| format!("{} {n}", c.name)).find(|n| !self.conns.iter().any(|c| c.name == *n)).unwrap();
+                // The copy's secrets go to the keyring under its own name, so read the original's.
+                self.conns.push(Conn { name: name.clone(), url: crate::secrets::load(&c.name, &c.url), saved: true });
+                self.save_conns();
+                self.status = Ok(format!("duplicated as {name}"));
+            }
+            Item::Databases if open => self.databases_open = !self.databases_open,
+            Item::Databases if close => {
+                if !std::mem::take(&mut self.databases_open) {
+                    self.select_item(Item::Conn(self.active.unwrap()));
+                }
+            }
+            Item::Database(_) if close => {
+                self.databases_open = false;
+                self.select_item(Item::Databases);
+            }
+            Item::Database(d) if key.code == KeyCode::Enter => {
+                self.use_database(d);
+            }
+            Item::Folder(k) if open => {
+                if !self.open_folders.remove(&k) {
+                    self.open_folders.insert(k);
+                }
+            }
+            Item::Folder(k) if close => {
+                if !self.open_folders.remove(&k) {
+                    self.select_item(Item::Conn(self.active.unwrap()));
+                }
+            }
+            Item::Obj(t) | Item::Column(t, _) if matches!(key.code, KeyCode::Char('s' | 'P')) => self.select_object(t),
+            Item::Obj(t) | Item::Column(t, _) if key.code == KeyCode::Enter && self.objects[t].kind.is_relation() => self.select_object(t),
+            Item::Obj(t) | Item::Column(t, _) if key.code == KeyCode::Char('S') => self.summarize(t),
+            Item::Obj(t) if expand && self.objects[t].kind.is_relation() => {
+                if self.objects[t].columns.take().is_none() {
+                    let (schema, name) = (self.objects[t].schema.clone(), self.objects[t].name.clone());
+                    let Some(db) = self.idle_db() else { return true };
+                    match db.columns(&schema, &name) {
+                        Ok(cols) => {
+                            self.objects[t].pk = db.primary_key(&schema, &name).unwrap_or_default();
+                            self.objects[t].columns = Some(cols);
+                        }
+                        Err(e) => self.status = err(e),
+                    }
+                }
+            }
+            Item::Obj(t) if close => {
+                if self.objects[t].columns.take().is_none() {
+                    self.select_item(Item::Folder(self.objects[t].kind));
+                }
+            }
+            Item::Column(t, _) if close => {
+                self.objects[t].columns = None;
+                self.select_item(Item::Obj(t));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// neo-tree style changes to the object or column under the cursor.
+    fn on_object_key(&mut self, item: Item, key: KeyEvent) -> bool {
+        let c = match key.code {
+            KeyCode::Char(c) => c,
+            KeyCode::Delete => 'd',
+            _ => return false,
+        };
+        let (t, column) = match item {
+            Item::Folder(Kind::Table) if c == 'a' => {
+                self.table_form(None);
+                return true;
+            }
+            Item::Obj(t) => (t, None),
+            Item::Column(t, c) => (t, self.objects[t].columns.as_ref().map(|cols| cols[c].clone())),
+            _ => return false,
+        };
+        let Node { kind, schema, name, .. } = &self.objects[t];
+        let (kind, schema, name) = (*kind, schema.clone(), name.clone());
+        let table = kind == Kind::Table;
+        let prompt = |title: String, text: String, op| Some(Popup::ObjectPrompt { title, input: input(&text), op });
+        // Say up front when this database can't rename or retype, rather than after the user has typed.
+        let unsupported = match (c, &column) {
+            ('r', None) => Some(db::Ddl::Rename { kind, schema: &schema, name: &name, to: &name }),
+            ('t', Some((col, ty))) if table => Some(db::Ddl::SetType { schema: &schema, table: &name, column: col, ty }),
+            _ => None,
+        }
+        .and_then(|op| self.db.as_ref()?.ddl_sql(&op).err());
+        if let Some(e) = unsupported {
+            self.status = err(e);
+            return true;
+        }
+        match (c, column) {
+            ('y', None) => self.copy(name),
+            ('y', Some((col, _))) => self.copy(col),
+            ('Y', None) => self.copy(format!("{}.{}", db::quote_ident(self.quote, &schema), db::quote_ident(self.quote, &name))),
+            ('Y', Some((col, _))) => self.copy(format!("{}.{}", db::quote_ident(self.quote, &name), db::quote_ident(self.quote, &col))),
+            ('r', None) => {
+                self.popup = prompt(format!("Rename {} {name} to:", kind.sql().to_lowercase()), name.clone(), PendingOp::Rename { kind, schema, name })
+            }
+            ('r', Some((column, _))) if table => {
+                self.popup = prompt(format!("Rename column {column} to:"), column.clone(), PendingOp::RenameColumn { schema, table: name, column })
+            }
+            ('t', Some((column, ty))) if table => {
+                self.popup = prompt(format!("Change type of {column}:"), ty, PendingOp::SetType { schema, table: name, column })
+            }
+            ('c', None) if table => self.popup = prompt(format!("Copy {name} to new table:"), format!("{name}_copy"), PendingOp::Copy { schema, name }),
+            ('a', _) if table => self.table_form(Some((schema, name))),
+            ('p', Some((col, ty))) if table => {
+                let Some(db) = self.idle_db() else { return true };
+                match db.primary_key_sql(&schema, &name, &[(col, ty)]) {
+                    Ok(sql) => self.popup = Some(Popup::Confirm { message: format!("{sql}\n\nRun it? (y/n)"), action: ConfirmAction::RunSql(sql) }),
+                    Err(e) => self.status = err(e),
+                }
+            }
+            ('m', None) if table => {
+                let Some(db) = self.idle_db() else { return true };
+                let mut dests: Vec<(String, Dest)> =
+                    db.move_targets(&schema).unwrap_or_default().into_iter().map(|d| (format!("move to database {d}"), Dest::Database(d))).collect();
+                dests.extend(
+                    (0..self.conns.len())
+                        .filter(|&i| Some(i) != self.active)
+                        .map(|i| (format!("copy to {} (original stays)", self.conns[i].name), Dest::Conn(i))),
+                );
+                if dests.is_empty() {
+                    self.status = Err("no other database or connection to move it to".into());
+                } else {
+                    self.popup = Some(Popup::MoveTo { schema, table: name, dests, sel: 0 });
+                }
+            }
+            ('F', Some((column, _))) if table => {
+                // Say up front when this database can't, rather than after the table is typed.
+                if let Some(Err(e)) = self.db.as_ref().map(|db| db.foreign_key_sql(&schema, &name, &column, "t")) {
+                    self.status = err(e);
+                    return true;
+                }
+                self.popup =
+                    prompt(format!("{column} references (table or table(column)):"), String::new(), PendingOp::ForeignKey { schema, table: name, column })
+            }
+            ('d', column) if column.is_none() || table => {
+                let Some(db) = self.idle_db() else { return true };
+                let op = match &column {
+                    None => db::Ddl::Drop { kind, schema: &schema, name: &name },
+                    Some((col, _)) => db::Ddl::DropColumn { schema: &schema, table: &name, column: col },
+                };
+                match db.ddl_sql(&op) {
+                    Ok(sql) => self.popup = Some(Popup::Confirm { message: format!("{sql}\n\nRun it? (y/n)"), action: ConfirmAction::RunSql(sql) }),
+                    Err(e) => self.status = err(e),
+                }
+            }
+            ('i', None) if table => {
+                let Some(db) = self.idle_db() else { return true };
+                match db.columns(&schema, &name) {
+                    Ok(cols) => {
+                        let names: Vec<String> = cols.into_iter().map(|(n, _)| n).collect();
+                        let (sql, cursor) =
+                            insert_sql(self.quote, &format!("{}.{}", db::quote_ident(self.quote, &schema), db::quote_ident(self.quote, &name)), &names);
+                        self.edit_template(&sql, cursor);
+                    }
+                    Err(e) => self.status = err(e),
+                }
+            }
+            ('K', None) => {
+                let Some(db) = self.idle_db() else { return true };
+                match db.object_ddl(kind, &schema, &name) {
+                    Ok(value) => self.popup = Some(Popup::Value { column: name, value }),
+                    Err(e) => self.status = err(e),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Opens the new-table form, or the add-columns form for `adding` (schema, table).
+    fn table_form(&mut self, adding: Option<(String, String)>) {
+        let Some(db) = self.idle_db() else { return };
+        let types = db.column_types();
+        if types.is_empty() {
+            self.status = Err("no table form for this database; write the statement in the editor".into());
+            return;
+        }
+        let tables = self.objects.iter().filter(|o| o.kind == Kind::Table).map(|o| o.name.clone()).collect();
+        self.popup = Some(Popup::TableForm(Box::new(TableForm::new(adding, types, tables))));
+    }
+
+    /// Switches the connection to database `d` (SQL Server's USE) and reloads the explorer.
+    fn use_database(&mut self, d: usize) -> bool {
+        let name = self.databases.0[d].clone();
+        let Some(db) = self.idle_db() else { return false };
+        let sql = format!("USE {}", db::quote_ident(db.quote(), &name));
+        if let Err(e) = db.query(&sql) {
+            self.status = err(e);
+            return false;
+        }
+        if !self.reload_objects() {
+            return false;
+        }
+        self.open_folders = BTreeSet::from([Kind::Table, Kind::View]);
+        self.select_item(Item::Database(d));
+        self.status = Ok(if self.objects.is_empty() {
+            format!("using {name}: no tables yet (space d r refreshes after you create one)")
+        } else {
+            format!("using {name}")
+        });
+        true
+    }
+
+    /// a, r and d on the Databases folder or a database, like the object keys.
+    fn on_database_key(&mut self, item: Item, key: KeyEvent) -> bool {
+        let KeyCode::Char(c) = key.code else { return false };
+        let prompt = |title: &str, text: &str, op| Some(Popup::ObjectPrompt { title: title.into(), input: input(text), op });
+        match (item, c) {
+            (Item::Databases, 'a') => self.popup = prompt("New database name:", "", PendingOp::CreateDatabase),
+            (Item::Database(d), 'a') => {
+                if self.databases.0[d] != self.databases.1 && !self.use_database(d) {
+                    return true;
+                }
+                self.table_form(None);
+            }
+            (Item::Database(d), 'r') => {
+                let name = self.databases.0[d].clone();
+                self.popup = prompt(&format!("Rename database {name} to:"), &name, PendingOp::RenameDatabase { name: name.clone() });
+            }
+            (Item::Database(d), 'd') => {
+                let name = &self.databases.0[d];
+                let q = db::quote_ident(self.quote, name);
+                // SQL Server won't drop the database a session is using.
+                let sql = if *name == self.databases.1 { format!("USE master;\nDROP DATABASE {q}") } else { format!("DROP DATABASE {q}") };
+                self.popup = Some(Popup::Confirm { message: format!("{sql}\n\nRun it? (y/n)"), action: ConfirmAction::RunSql(sql) });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Runs the change a prompt asked for, `text` being what was typed.
+    fn run_object_op(&mut self, op: &PendingOp, text: &str) {
+        let q = |s: &str| db::quote_ident(self.quote, s);
+        let database_sql = match op {
+            PendingOp::CreateDatabase => Some(format!("CREATE DATABASE {}", q(text))),
+            PendingOp::RenameDatabase { name } => Some(format!("ALTER DATABASE {} MODIFY NAME = {}", q(name), q(text))),
+            PendingOp::ForeignKey { schema, table, column } => {
+                let Some(db) = self.idle_db() else { return };
+                match db.foreign_key_sql(schema, table, column, text) {
+                    Ok(sql) => Some(sql),
+                    Err(e) => {
+                        self.status = err(e);
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(sql) = database_sql {
+            if self.idle_db().is_some() {
+                self.execute(Some(sql));
+            }
+            return;
+        }
+        let (ddl, reselect) = match op {
+            PendingOp::Rename { kind, schema, name } => (db::Ddl::Rename { kind: *kind, schema, name, to: text }, (*kind, text.into(), None)),
+            PendingOp::RenameColumn { schema, table, column } => {
+                (db::Ddl::RenameColumn { schema, table, column, to: text }, (Kind::Table, table.clone(), Some(text.into())))
+            }
+            PendingOp::Copy { schema, name } => (db::Ddl::Copy { schema, name, to: text }, (Kind::Table, text.into(), None)),
+            PendingOp::CreateDatabase | PendingOp::RenameDatabase { .. } | PendingOp::ForeignKey { .. } => unreachable!("handled above"),
+            PendingOp::SetType { schema, table, column } => {
+                (db::Ddl::SetType { schema, table, column, ty: text }, (Kind::Table, table.clone(), Some(column.clone())))
+            }
+        };
+        let Some(db) = self.idle_db() else { return };
+        match db.ddl_sql(&ddl) {
+            Ok(sql) => {
+                self.execute(Some(sql));
+                if self.running.is_some() {
+                    self.reselect = Some(reselect);
+                }
+            }
+            Err(e) => self.status = err(e),
+        }
+    }
+
+    // ---- query editor ----
+
+    fn on_query(&mut self, key: KeyEvent) -> bool {
+        if !self.settings.vim {
+            // Plain editing: always insert; esc leaves the completion menu, else does what it does outside the editor.
+            self.mode = Mode::Insert;
+            if key.code == KeyCode::Esc && self.completion.is_none() {
+                return false;
+            }
+            return self.on_insert(key);
+        }
+        match self.mode {
+            Mode::Insert => self.on_insert(key),
+            Mode::Visual | Mode::VisualLine => self.on_visual(key),
+            Mode::Normal => self.on_normal(key),
+        }
+    }
+
+    fn on_insert(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(c) = &mut self.completion {
+            let n = c.items.len();
+            match key.code {
+                KeyCode::Tab => {
+                    let (item, kind, prefix) = (c.items[c.sel].clone(), c.kinds[c.sel], c.prefix);
+                    self.completion = None;
+                    match kind {
+                        CItem::Template(t) => self.expand_template(t, prefix),
+                        CItem::Postfix(key) => _ = self.expand_postfix(key),
+                        CItem::Word => {
+                            (0..prefix).for_each(|_| _ = self.editor.delete_char());
+                            self.editor.insert_str(item);
+                            // Picking a table for a template variable moves on to the next one, like DataGrip.
+                            if self.snippet.is_some() {
+                                self.next_stop(true);
+                            }
+                        }
+                    }
+                    return true;
+                }
+                KeyCode::Down => c.sel = (c.sel + 1) % n,
+                KeyCode::Char('j' | 'n') if ctrl => c.sel = (c.sel + 1) % n,
+                KeyCode::Up => c.sel = (c.sel + n - 1) % n,
+                KeyCode::Char('k' | 'p') if ctrl => c.sel = (c.sel + n - 1) % n,
+                KeyCode::Esc => self.completion = None,
+                _ => return self.insert_key(key),
+            }
+            return true;
+        }
+        match key.code {
+            // Tab / shift+Tab / enter move between a template's variables; esc ends it.
+            KeyCode::Tab | KeyCode::Enter if self.snippet.is_some() => self.next_stop(true),
+            KeyCode::BackTab if self.snippet.is_some() => self.next_stop(false),
+            KeyCode::Tab if self.try_expand() => {}
+            _ => {
+                if key.code == KeyCode::Esc {
+                    self.snippet = None;
+                }
+                return self.insert_key(key);
+            }
+        }
+        true
+    }
+
+    /// Tab after a template abbreviation (`sel`) or a postfix (`orders.from`): expands it.
+    fn try_expand(&mut self) -> bool {
+        let (row, col) = self.editor.cursor();
+        let line: Vec<char> = self.editor.lines()[row].chars().collect();
+        let start = (0..col).rev().take_while(|&i| line[i].is_alphanumeric() || line[i] == '_' || line[i] == '.').last().unwrap_or(col);
+        let word: String = line[start..col].iter().collect();
+        if let Some(t) = snippet::TEMPLATES.iter().position(|t| t.abbr == word.to_lowercase() && t.offered(self.dialect)) {
+            self.expand_template(t, word.chars().count());
+            return true;
+        }
+        match word.rsplit_once('.') {
+            Some((_, key)) if snippet::POSTFIX.iter().any(|(k, _)| *k == key) => {
+                let key = snippet::POSTFIX.iter().find(|(k, _)| *k == key).map(|(k, _)| *k).unwrap_or("from");
+                self.expand_postfix(key)
+            }
+            _ => false,
+        }
+    }
+
+    /// Replaces `prefix` chars before the cursor with template `t` and starts filling its variables.
+    fn expand_template(&mut self, t: usize, prefix: usize) {
+        (0..prefix).for_each(|_| _ = self.editor.delete_char());
+        let (r0, c0) = self.editor.cursor();
+        let (text, mut stops, end) = snippet::expand(&snippet::TEMPLATES[t]);
+        self.editor.insert_str(&text);
+        let abs = |(dr, dc): (usize, usize)| (r0 + dr, if dr == 0 { c0 + dc } else { dc });
+        stops.iter_mut().for_each(|s| s.spots.iter_mut().for_each(|p| *p = abs(*p)));
+        stops.retain(|s| !s.spots.is_empty());
+        self.snippet = Some(Snippet { stops, cur: 0, end: abs(end), entry_len: 0 });
+        if self.snippet.as_ref().is_some_and(|s| s.stops.is_empty()) {
+            self.next_stop(true);
+        } else {
+            self.enter_stop(0);
+        }
+    }
+
+    /// `table.from|cfrom|afrom` before the cursor becomes a select from that table.
+    fn expand_postfix(&mut self, key: &str) -> bool {
+        let (row, col) = self.editor.cursor();
+        let line: Vec<char> = self.editor.lines()[row].chars().collect();
+        let start = (0..col).rev().take_while(|&i| line[i].is_alphanumeric() || line[i] == '_' || line[i] == '.').last().unwrap_or(col);
+        let word: String = line[start..col].iter().collect();
+        let Some((table, _)) = word.rsplit_once('.') else { return false };
+        let short = table.rsplit('.').next().unwrap_or(table).to_lowercase();
+        let columns: Vec<String> = self.column_index().iter().find(|(t, _)| t.to_lowercase() == short).map(|(_, c)| c.clone()).unwrap_or_default();
+        let Some((text, at)) = snippet::postfix(key, table, &columns) else { return false };
+        // `select orders.from` already has its select.
+        let before: String = line[..start].iter().collect();
+        let (text, at, start) = match before.trim_end().to_lowercase().ends_with("select") {
+            true => {
+                let keep = before.trim_end().len() - "select".len();
+                (text, at, before[..keep].chars().count())
+            }
+            false => (text, at, start),
+        };
+        (0..col - start).for_each(|_| _ = self.editor.delete_char());
+        self.editor.insert_str(&text);
+        self.editor.move_cursor(CursorMove::Jump(row as u16, (start + at) as u16));
+        true
+    }
+
+    fn line_len(&self, row: usize) -> usize {
+        self.editor.lines().get(row).map_or(0, |l| l.chars().count())
+    }
+
+    /// Moves every template position on `row` at or after `from` by `delta`, except the variable spot `except`.
+    fn shift_spots(&mut self, row: usize, from: usize, delta: isize, except: (usize, usize)) {
+        let Some(s) = &mut self.snippet else { return };
+        let mv = |p: &mut (usize, usize)| {
+            if p.0 == row && p.1 >= from {
+                p.1 = (p.1 as isize + delta).max(0) as usize;
+            }
+        };
+        for (si, stop) in s.stops.iter_mut().enumerate() {
+            for (k, p) in stop.spots.iter_mut().enumerate() {
+                if (si, k) != except {
+                    mv(p);
+                }
+            }
+        }
+        mv(&mut s.end);
+    }
+
+    /// Writes `value` over the `old` chars at spot `k` of variable `si`.
+    fn replace_spot(&mut self, si: usize, k: usize, old: usize, value: &str) {
+        let Some((row, col)) = self.snippet.as_ref().map(|s| s.stops[si].spots[k]) else { return };
+        self.editor.cancel_selection();
+        self.editor.move_cursor(CursorMove::Jump(row as u16, col as u16));
+        if old > 0 {
+            self.editor.start_selection();
+            (0..old).for_each(|_| self.editor.move_cursor(CursorMove::Forward));
+        }
+        self.editor.insert_str(value);
+        self.shift_spots(row, col + old, value.chars().count() as isize - old as isize, (si, k));
+    }
+
+    /// The current text of variable `name`, if the template has it.
+    fn stop_value(&self, name: &str) -> Option<String> {
+        let s = self.snippet.as_ref()?;
+        let stop = s.stops.iter().find(|st| st.name == name)?;
+        let (row, col) = *stop.spots.first()?;
+        Some(self.editor.lines().get(row)?.chars().skip(col).take(stop.len).collect())
+    }
+
+    /// Puts the cursor on variable `i`: its default selected, or the list of tables or columns it takes.
+    fn enter_stop(&mut self, i: usize) {
+        let Some((fill, n)) = self.snippet.as_mut().map(|s| {
+            s.cur = i;
+            (s.stops[i].fill, s.stops[i].spots.len())
+        }) else {
+            return;
+        };
+        let table = ["table", "table_name"].iter().find_map(|n| self.stop_value(n)).filter(|t| !t.is_empty());
+        let columns = |me: &mut Self| -> Vec<String> {
+            let t = table.as_deref().map(|t| t.rsplit('.').next().unwrap_or(t).trim_matches('"').to_lowercase()).unwrap_or_default();
+            me.column_index().iter().find(|(name, _)| name.to_lowercase() == t).map(|(_, c)| c.clone()).unwrap_or_default()
+        };
+        if fill == snippet::Fill::Columns {
+            let value = columns(self).join(", ");
+            let old = self.snippet.as_ref().map_or(0, |s| s.stops[i].len);
+            for k in 0..n {
+                self.replace_spot(i, k, old, &value);
+            }
+            if let Some(s) = &mut self.snippet {
+                s.stops[i].len = value.chars().count();
+            }
+        }
+        let Some(((row, col), len)) = self.snippet.as_ref().map(|s| (s.stops[i].spots[0], s.stops[i].len)) else { return };
+        self.editor.cancel_selection();
+        self.editor.move_cursor(CursorMove::Jump(row as u16, col as u16));
+        if len > 0 {
+            self.editor.start_selection();
+            (0..len).for_each(|_| self.editor.move_cursor(CursorMove::Forward));
+        }
+        let line = self.line_len(row);
+        if let Some(s) = &mut self.snippet {
+            s.entry_len = line;
+        }
+        let items: Vec<String> = match fill {
+            snippet::Fill::Table => self.objects.iter().filter(|o| o.kind.is_relation()).map(|o| o.name.clone()).collect(),
+            snippet::Fill::Complete => columns(self),
+            _ => vec![],
+        };
+        self.completion = (!items.is_empty()).then(|| Completion { kinds: vec![CItem::Word; items.len()], items, sel: 0, prefix: 0 });
+    }
+
+    /// Takes what was typed into the current variable (copying it to its other spots) and goes to the next or
+    /// previous one; past the last, the cursor goes to the template's end and filling in is over.
+    fn next_stop(&mut self, forward: bool) {
+        let Some((i, (row, col), old, entry, n)) = self
+            .snippet
+            .as_ref()
+            .map(|s| (s.cur, s.stops.get(s.cur).map_or(s.end, |st| st.spots[0]), s.stops.get(s.cur).map_or(0, |st| st.len), s.entry_len, s.stops.len()))
+        else {
+            return;
+        };
+        self.editor.cancel_selection();
+        self.completion = None;
+        if i < n {
+            let new = (old as isize + self.line_len(row) as isize - entry as isize).max(0) as usize;
+            let value: String = self.editor.lines()[row].chars().skip(col).take(new).collect();
+            self.shift_spots(row, col + old, new as isize - old as isize, (i, 0));
+            let spots = self.snippet.as_ref().map_or(0, |s| s.stops[i].spots.len());
+            for k in 1..spots {
+                self.replace_spot(i, k, old, &value);
+            }
+            if let Some(s) = &mut self.snippet {
+                s.stops[i].len = new;
+            }
+        }
+        match (forward, i + 1 < n) {
+            (true, true) => self.enter_stop(i + 1),
+            (false, _) => self.enter_stop(i.saturating_sub(1)),
+            (true, false) => {
+                let end = self.snippet.take().map_or((row, col), |s| s.end);
+                self.editor.move_cursor(CursorMove::Jump(end.0 as u16, end.1 as u16));
+            }
+        }
+    }
+
+    fn insert_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let plain_j = key.code == KeyCode::Char('j') && key.modifiers.is_empty() && self.settings.vim;
+        if plain_j && self.insert_j.take().is_some_and(|t| t.elapsed() <= JJ_TIMEOUT) {
+            _ = self.editor.delete_char();
+            self.mode = Mode::Normal;
+            self.completion = None;
+            self.snippet = None;
+            return true;
+        }
+        self.insert_j = plain_j.then(Instant::now);
+        match key.code {
+            KeyCode::Esc if self.settings.vim => self.mode = Mode::Normal,
+            KeyCode::Char('a') if ctrl => self.editor.select_all(),
+            KeyCode::Char('c') if ctrl => {
+                self.editor.copy();
+                let text = self.editor.yank_text();
+                self.copy(text);
+            }
+            KeyCode::Char('v') if ctrl => self.paste_system(),
+            _ => _ = self.editor.input(key),
+        }
+        let typed = matches!(key.code, KeyCode::Char(_) if !ctrl) || key.code == KeyCode::Backspace;
+        self.completion = if typed { self.complete() } else { None };
+        true
+    }
+
+    /// Column names per relation, loaded once per connection for autocomplete.
+    fn column_index(&mut self) -> &[(String, Vec<String>)] {
+        if self.all_columns.is_none()
+            && let Some(db) = self.db.as_mut()
+        {
+            // shortcut: loads every relation's columns synchronously on first completion (capped at 300); load in the background for huge schemas.
+            let mut out = vec![];
+            for n in self.objects.iter().filter(|n| n.kind.is_relation()).take(300) {
+                let cols = db.columns(&n.schema, &n.name).unwrap_or_default();
+                out.push((n.name.clone(), cols.into_iter().map(|(name, _)| name).collect()));
+            }
+            self.all_columns = Some(out);
+        }
+        self.all_columns.as_deref().unwrap_or_default()
+    }
+
+    fn complete(&mut self) -> Option<Completion> {
+        let (row, col) = self.editor.cursor();
+        let line: Vec<char> = self.editor.lines()[row].chars().collect();
+        let start = (0..col).rev().take_while(|&i| line[i].is_alphanumeric() || line[i] == '_' || line[i] == '.').last().unwrap_or(col);
+        let word: String = line[start..col].iter().collect();
+        let (qual, prefix) = match word.rsplit_once('.') {
+            Some((q, p)) => (Some(q.rsplit('.').next().unwrap().to_lowercase()), p.to_string()),
+            None => (None, word),
+        };
+        if qual.is_none() && prefix.chars().count() < 2 {
+            return None;
+        }
+        let lower = prefix.to_lowercase();
+        let lowercase_kw = prefix.chars().all(|c| !c.is_uppercase());
+        let mut cands: Vec<String> = vec![];
+        let names: Vec<String> = self.objects.iter().filter(|n| n.kind.is_relation() || n.kind == Kind::Function).map(|n| n.name.clone()).collect();
+        let index = self.column_index();
+        match &qual {
+            Some(q) => cands.extend(index.iter().filter(|(t, _)| t.to_lowercase() == *q).flat_map(|(_, c)| c.iter().cloned())),
+            None => {
+                cands.extend(index.iter().flat_map(|(_, c)| c.iter().cloned()));
+                cands.extend(names);
+                cands.extend(KEYWORDS.iter().map(|k| if lowercase_kw { k.to_lowercase() } else { k.to_string() }));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let words: Vec<String> =
+            cands.into_iter().filter(|c| c.to_lowercase().starts_with(&lower) && c.to_lowercase() != lower && seen.insert(c.clone())).take(50).collect();
+        // Templates first (an exact abbreviation on top, so Tab expands it), like snippets in LazyVim's menu.
+        let mut items = vec![];
+        let mut kinds = vec![];
+        match &qual {
+            None => {
+                let mut ts: Vec<usize> = (0..snippet::TEMPLATES.len())
+                    .filter(|&i| snippet::TEMPLATES[i].abbr.starts_with(&lower) && snippet::TEMPLATES[i].offered(self.dialect))
+                    .collect();
+                ts.sort_by_key(|&i| snippet::TEMPLATES[i].abbr != lower);
+                for i in ts {
+                    items.push(format!("{}  {}", snippet::TEMPLATES[i].abbr, snippet::TEMPLATES[i].desc));
+                    kinds.push(CItem::Template(i));
+                }
+            }
+            Some(q) if self.objects.iter().any(|o| o.kind.is_relation() && o.name.to_lowercase() == *q) => {
+                for (k, desc) in snippet::POSTFIX.iter().filter(|(k, _)| k.starts_with(&lower)) {
+                    items.push(format!("{k}  {}", desc.replace("TABLE", q)));
+                    kinds.push(CItem::Postfix(k));
+                }
+            }
+            _ => {}
+        }
+        kinds.extend(words.iter().map(|_| CItem::Word));
+        items.extend(words);
+        (!items.is_empty()).then(|| Completion { items, kinds, sel: 0, prefix: prefix.chars().count() })
+    }
+
+    /// Cursor motions shared by normal, visual and operator-pending modes. Returns false if `key` isn't one.
+    fn motion(&mut self, key: KeyEvent) -> bool {
+        let e = &mut self.editor;
+        let m = match key.code {
+            KeyCode::Char('h') | KeyCode::Left => CursorMove::Back,
+            KeyCode::Char('j') | KeyCode::Down => CursorMove::Down,
+            KeyCode::Char('k') | KeyCode::Up => CursorMove::Up,
+            KeyCode::Char('l') | KeyCode::Right => CursorMove::Forward,
+            KeyCode::Char('w' | 'W') => CursorMove::WordForward,
+            KeyCode::Char('b' | 'B') => CursorMove::WordBack,
+            KeyCode::Char('e' | 'E') => CursorMove::WordEnd,
+            KeyCode::Char('0') | KeyCode::Home => CursorMove::Head,
+            KeyCode::Char('$') | KeyCode::End => CursorMove::End,
+            KeyCode::Char('G') => CursorMove::Bottom,
+            KeyCode::Char('}') => CursorMove::ParagraphForward,
+            KeyCode::Char('{') => CursorMove::ParagraphBack,
+            KeyCode::Char('^') => {
+                first_non_blank(e);
+                return true;
+            }
+            KeyCode::Char(c @ (';' | ',')) => {
+                if let Some((kind, ch)) = self.last_find {
+                    let kind = if c == ',' { flip_find(kind) } else { kind };
+                    self.find(kind, ch, None);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        e.move_cursor(m);
+        true
+    }
+
+    /// f/F/t/T on the current line, moving the cursor or applying an operator up to the target.
+    fn find(&mut self, kind: char, c: char, op: Option<Op>) {
+        let (row, col) = self.editor.cursor();
+        let line: Vec<char> = self.editor.lines()[row].chars().collect();
+        let Some(target) = find_char(&line, col, c, kind) else { return };
+        let Some(op) = op else {
+            return self.editor.move_cursor(CursorMove::Jump(row as u16, target as u16));
+        };
+        self.editor.start_selection();
+        // Forward finds include the target char; backward ones stop before the cursor.
+        let end = if matches!(kind, 'f' | 't') { target + 1 } else { target };
+        self.editor.move_cursor(CursorMove::Jump(row as u16, end as u16));
+        self.apply_op(op);
+    }
+
+    fn apply_op(&mut self, op: Op) {
+        let e = &mut self.editor;
+        match op {
+            Op::Delete => _ = e.cut(),
+            Op::Change => {
+                e.cut();
+                self.mode = Mode::Insert;
+            }
+            Op::Yank => {
+                let start = e.selection_range().map(|(s, _)| s);
+                e.copy();
+                e.cancel_selection();
+                if let Some((r, c)) = start {
+                    e.move_cursor(CursorMove::Jump(r as u16, c as u16));
+                }
+                let text = e.yank_text();
+                self.copy(text);
+            }
+        }
+    }
+
+    fn on_operator(&mut self, op: Op, key: KeyEvent) {
+        let KeyCode::Char(c) = key.code else { return };
+        let e = &mut self.editor;
+        let last_row = e.lines().len() - 1;
+        match c {
+            _ if c == ['d', 'c', 'y'][op as usize] => {
+                if op == Op::Change {
+                    first_non_blank(e);
+                    e.start_selection();
+                    e.move_cursor(CursorMove::End);
+                } else {
+                    select_line(e);
+                }
+                self.apply_op(op);
+            }
+            'j' | 'k' => {
+                if c == 'k' {
+                    e.move_cursor(CursorMove::Up);
+                }
+                e.move_cursor(CursorMove::Head);
+                e.start_selection();
+                e.move_cursor(CursorMove::Down);
+                e.move_cursor(CursorMove::End);
+                if e.cursor().0 < last_row {
+                    e.move_cursor(CursorMove::Forward);
+                }
+                self.apply_op(op);
+            }
+            'G' => {
+                e.move_cursor(CursorMove::Head);
+                e.start_selection();
+                e.move_cursor(CursorMove::Bottom);
+                e.move_cursor(CursorMove::End);
+                self.apply_op(op);
+            }
+            'i' | 'a' => self.pending = Some(Pending::Object(op, c == 'a')),
+            'f' | 'F' | 't' | 'T' => self.pending = Some(Pending::Find(c, Some(op))),
+            _ => {
+                self.editor.start_selection();
+                if !self.motion(key) {
+                    self.editor.cancel_selection();
+                    return;
+                }
+                // `e` is inclusive in vim; `cw` behaves like `ce`.
+                if matches!(c, 'e' | 'E') {
+                    self.editor.move_cursor(CursorMove::Forward);
+                }
+                self.apply_op(op);
+            }
+        }
+    }
+
+    fn on_normal(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl {
+            match key.code {
+                KeyCode::Char('r' | 'y') => _ = self.editor.redo(),
+                KeyCode::Char('z') => _ = self.editor.undo(),
+                _ => return false,
+            }
+            return true;
+        }
+        if self.motion(key) {
+            return true;
+        }
+        let e = &mut self.editor;
+        match key.code {
+            KeyCode::Char('i') => {}
+            KeyCode::Char('a') => e.move_cursor(CursorMove::Forward),
+            KeyCode::Char('I') => first_non_blank(e),
+            KeyCode::Char('A') => e.move_cursor(CursorMove::End),
+            KeyCode::Char('o') => {
+                e.move_cursor(CursorMove::End);
+                e.insert_newline();
+            }
+            KeyCode::Char('O') => {
+                e.move_cursor(CursorMove::Head);
+                e.insert_newline();
+                e.move_cursor(CursorMove::Up);
+            }
+            KeyCode::Char('C') => _ = e.delete_line_by_end(),
+            KeyCode::Char('s') => _ = e.delete_next_char(),
+            _ => {
+                match key.code {
+                    KeyCode::Char('x') | KeyCode::Delete => _ = e.delete_next_char(),
+                    KeyCode::Char('X') => _ = e.delete_char(),
+                    KeyCode::Char('D') => _ = e.delete_line_by_end(),
+                    KeyCode::Char('p') => {
+                        e.move_cursor(CursorMove::Forward);
+                        e.paste();
+                    }
+                    KeyCode::Char('P') => _ = e.paste(),
+                    KeyCode::Char('u') => _ = e.undo(),
+                    KeyCode::Char('J') => {
+                        let row = e.cursor().0;
+                        rewrite_lines(e, |l| {
+                            if row + 1 < l.len() {
+                                let next = l.remove(row + 1);
+                                l[row] = format!("{} {}", l[row].trim_end(), next.trim_start());
+                            }
+                        });
+                    }
+                    KeyCode::Char('~') => {
+                        let (row, col) = e.cursor();
+                        rewrite_lines(e, |l| {
+                            l[row] = l[row].chars().enumerate().map(|(i, c)| if i == col { toggle_case(c) } else { c }).collect();
+                        });
+                        e.move_cursor(CursorMove::Forward);
+                    }
+                    KeyCode::Char('v') => {
+                        e.start_selection();
+                        self.mode = Mode::Visual;
+                    }
+                    KeyCode::Char('V') => {
+                        e.move_cursor(CursorMove::Head);
+                        e.start_selection();
+                        e.move_cursor(CursorMove::End);
+                        self.mode = Mode::VisualLine;
+                    }
+                    KeyCode::Char('g') => self.pending = Some(Pending::G),
+                    KeyCode::Char('d') => self.pending = Some(Pending::Op(Op::Delete)),
+                    KeyCode::Char('c') => self.pending = Some(Pending::Op(Op::Change)),
+                    KeyCode::Char('y') => self.pending = Some(Pending::Op(Op::Yank)),
+                    KeyCode::Char(c @ ('f' | 'F' | 't' | 'T')) => self.pending = Some(Pending::Find(c, None)),
+                    KeyCode::Char('r') => self.pending = Some(Pending::Replace),
+                    KeyCode::Char('>') => self.pending = Some(Pending::Indent(true)),
+                    KeyCode::Char('<') => self.pending = Some(Pending::Indent(false)),
+                    KeyCode::Char('/') => self.popup = Some(Popup::Search(input(""))),
+                    KeyCode::Char('n') => self.search_next(true),
+                    KeyCode::Char('N') => self.search_next(false),
+                    KeyCode::Char('*') => {
+                        let (row, col) = e.cursor();
+                        let line: Vec<char> = e.lines()[row].chars().collect();
+                        if let Some((s, end)) = text_object(&line, col, 'w', false) {
+                            let word: String = line[s..end].iter().collect();
+                            self.search(&format!(r"\b{}\b", regex_escape(&word)));
+                        }
+                    }
+                    KeyCode::Enter => self.execute(None),
+                    KeyCode::Backspace => self.open_queries(false),
+                    _ => return false,
+                }
+                return true;
+            }
+        }
+        // Every arm above that falls through here enters insert mode.
+        self.mode = Mode::Insert;
+        true
+    }
+
+    fn search(&mut self, pattern: &str) {
+        if let Err(e) = self.editor.set_search_pattern(pattern) {
+            self.status = Err(format!("bad pattern: {e}"));
+            return;
+        }
+        self.search_next(true);
+    }
+
+    fn search_next(&mut self, forward: bool) {
+        if self.editor.search_pattern().is_none() {
+            return;
+        }
+        let found = if forward { self.editor.search_forward(false) } else { self.editor.search_back(false) };
+        if !found {
+            self.status = Err("pattern not found".into());
+        }
+    }
+
+    fn selected_rows(&self) -> Option<(usize, usize)> {
+        self.editor.selection_range().map(|((r1, _), (r2, _))| (r1, r2))
+    }
+
+    fn comment_selection(&mut self) {
+        if let Some((r1, r2)) = self.selected_rows() {
+            self.editor.cancel_selection();
+            rewrite_lines(&mut self.editor, |l| toggle_comment(&mut l[r1..=r2]));
+            self.mode = Mode::Normal;
+        }
+    }
+
+    fn on_visual(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            // ctrl+c leaves visual mode like vim's; other ctrl keys must not act as their plain letter (ctrl+c was `c`, change).
+            if key.code != KeyCode::Char('c') {
+                return false;
+            }
+            self.editor.cancel_selection();
+            self.mode = Mode::Normal;
+            return true;
+        }
+        let line = self.mode == Mode::VisualLine;
+        if self.motion(key) {
+            // shortcut: visual-line only extends downward cleanly; selecting above the anchor line misses the anchor's tail.
+            if line {
+                let m = if matches!(key.code, KeyCode::Char('k') | KeyCode::Up) { CursorMove::Head } else { CursorMove::End };
+                self.editor.move_cursor(m);
+            }
+            return true;
+        }
+        match key.code {
+            KeyCode::Esc => self.editor.cancel_selection(),
+            KeyCode::Char('v') if !line => self.editor.cancel_selection(),
+            KeyCode::Char('V') if line => self.editor.cancel_selection(),
+            KeyCode::Char('v') => self.mode = Mode::Visual,
+            KeyCode::Char('V') => self.mode = Mode::VisualLine,
+            KeyCode::Char('y') => self.apply_op(Op::Yank),
+            KeyCode::Char('d' | 'x') => self.apply_op(Op::Delete),
+            KeyCode::Char('c') => {
+                self.apply_op(Op::Change);
+                return true;
+            }
+            KeyCode::Char(c @ ('>' | '<')) => {
+                if let Some((r1, r2)) = self.selected_rows() {
+                    self.editor.cancel_selection();
+                    rewrite_lines(&mut self.editor, |l| indent(&mut l[r1..=r2], c == '>'));
+                }
+            }
+            KeyCode::Char('g') => {
+                self.pending = Some(Pending::G);
+                return true;
+            }
+            KeyCode::Enter => {
+                let sql = self.selected_text();
+                self.editor.cancel_selection();
+                self.execute(sql);
+            }
+            _ => return matches!(key.code, KeyCode::Char(_)), // swallow stray letters so they don't jump panes
+        }
+        if !self.editor.is_selecting() {
+            self.mode = Mode::Normal;
+        }
+        true
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let ((r1, c1), (r2, c2)) = self.editor.selection_range()?;
+        let lines = self.editor.lines();
+        let mut out = String::new();
+        for (r, line) in lines.iter().enumerate().take(r2 + 1).skip(r1) {
+            let start = if r == r1 { c1 } else { 0 };
+            let end = if r == r2 { c2 } else { line.chars().count() };
+            out.extend(line.chars().skip(start).take(end.saturating_sub(start)));
+            if r != r2 {
+                out.push('\n');
+            }
+        }
+        Some(out)
+    }
+
+    // ---- results ----
+
+    fn result(&self) -> Option<&ResultSet> {
+        self.results.get(self.res_tab)
+    }
+
+    fn table(&self) -> &Table {
+        self.result().map_or(&NO_TABLE, |r| &r.table)
+    }
+
+    /// Shows result tab `i` with fresh view state.
+    fn select_tab(&mut self, i: usize) {
+        self.res_tab = i;
+        self.sort = None;
+        self.res_filter.clear();
+        self.res_filtering = false;
+        self.apply_res_filter();
+        (self.res_col, self.res_col_off) = (0, 0);
+    }
+
+    fn apply_res_filter(&mut self) {
+        let needle = self.res_filter.to_lowercase();
+        let rows = &self.table().rows;
+        let mut res_rows: Vec<usize> = (0..rows.len()).filter(|&i| needle.is_empty() || rows[i].iter().any(|c| c.to_lowercase().contains(&needle))).collect();
+        if let Some((col, asc)) = self.sort {
+            res_rows.sort_by(|&a, &b| {
+                let (x, y) = (&rows[a][col], &rows[b][col]);
+                let ord = match (x.parse::<f64>(), y.parse::<f64>()) {
+                    (Ok(x), Ok(y)) => x.total_cmp(&y),
+                    _ => x.cmp(y),
+                };
+                if asc { ord } else { ord.reverse() }
+            });
+        }
+        self.res_rows = res_rows;
+        (self.res_sel, self.res_off) = (0, 0);
+    }
+
+    fn column_matches(&self, needle: &str) -> Vec<usize> {
+        let headers = &self.table().headers;
+        (0..headers.len()).filter(|&i| fuzzy(needle, &headers[i])).collect()
+    }
+
+    /// The table the current result came from: the relation after the first FROM, if it is in the explorer.
+    fn result_source(&self) -> Option<(String, String)> {
+        let tokens: Vec<&str> = self.result()?.sql.split_whitespace().collect();
+        let from = tokens.iter().position(|t| t.eq_ignore_ascii_case("from"))?;
+        let parts: Vec<String> =
+            tokens.get(from + 1)?.trim_end_matches([';', ',', ')']).split('.').map(|p| p.trim_matches(['"', '`', '[', ']']).to_lowercase()).collect();
+        let (schema, name) = match parts.as_slice() {
+            [name] => (None, name),
+            [.., schema, name] => (Some(schema), name),
+            [] => return None,
+        };
+        let o = self.objects.iter().find(|o| o.kind.is_relation() && o.name.to_lowercase() == *name && schema.is_none_or(|s| o.schema.to_lowercase() == *s))?;
+        Some((o.schema.clone(), o.name.clone()))
+    }
+
+    /// Writes an UPDATE (u), DELETE (d) or INSERT (i) for the cursor row into the editor for review, like sqlit.
+    fn write_dml(&mut self, kind: char) {
+        let Some(&r) = self.res_rows.get(self.res_sel) else {
+            self.status = Err("no results".into());
+            return;
+        };
+        let source = self.result_source();
+        let pk = match (&source, self.db.as_mut()) {
+            (Some((schema, name)), Some(db)) => db.primary_key(schema, name).unwrap_or_default(),
+            _ => vec![],
+        };
+        let t = self.table();
+        let headers = &t.headers;
+        let column = &headers[self.res_col];
+        if kind == 'u' && pk.iter().any(|k| k.eq_ignore_ascii_case(column)) {
+            self.status = Err("cannot edit a primary key column".into());
+            return;
+        }
+        let q = self.quote;
+        let table = source.as_ref().map_or("<table>".into(), |(s, n)| format!("{}.{}", db::quote_ident(q, s), db::quote_ident(q, n)));
+        // Match on the primary key when the result has all of it, else on every column.
+        let key_cols: Vec<usize> = pk.iter().filter_map(|k| headers.iter().position(|h| h.eq_ignore_ascii_case(k))).collect();
+        let key_cols = if !key_cols.is_empty() && key_cols.len() == pk.len() { key_cols } else { (0..headers.len()).collect() };
+        let row = &t.rows[r];
+        let cond = |i: usize| match row[i].as_str() {
+            "NULL" => format!("{} IS NULL", db::quote_ident(q, &headers[i])),
+            v => format!("{} = {}", db::quote_ident(q, &headers[i]), db::lit(v)),
+        };
+        let wh = key_cols.into_iter().map(cond).collect::<Vec<_>>().join(" AND ");
+        let (sql, cursor) = match kind {
+            'u' => {
+                let head = format!("UPDATE {table} SET {} = '", db::quote_ident(q, column));
+                (format!("{head}' WHERE {wh};"), head.chars().count())
+            }
+            'd' => {
+                let sql = format!("DELETE FROM {table} WHERE {wh};");
+                let n = sql.chars().count() - 1;
+                (sql, n)
+            }
+            _ => insert_sql(q, &table, headers),
+        };
+        let found = source.is_some();
+        self.edit_template(&sql, cursor);
+        if !found {
+            self.status = Ok("couldn't tell the table: replace <table>, then run".into());
+        }
+    }
+
+    /// Puts generated DML into the editor in insert mode, with the cursor at char `cursor` of its first line, for review.
+    fn edit_template(&mut self, sql: &str, cursor: usize) {
+        self.set_query(sql);
+        self.doc_name = None;
+        self.editor.move_cursor(CursorMove::Jump(0, cursor as u16));
+        self.focus(Pane::Query);
+        self.mode = Mode::Insert;
+        self.status = Ok("review, then ctrl+enter (or esc, enter) to run".into());
+    }
+
+    /// The visible (filtered, sorted) rows as CSV (c), JSON (j) or Markdown (m).
+    fn export_text(&self, fmt: char) -> Option<String> {
+        let t = self.table();
+        let rows = || self.res_rows.iter().map(|&i| &t.rows[i]);
+        Some(match fmt {
+            'c' => {
+                let field = |v: &String| if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.clone() };
+                std::iter::once(&t.headers).chain(rows()).map(|r| r.iter().map(field).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join("\n") + "\n"
+            }
+            'j' => {
+                let objs: Vec<serde_json::Value> = rows()
+                    .map(|r| {
+                        let m = t.headers.iter().zip(r).map(|(h, v)| {
+                            let v = match v.as_str() {
+                                "NULL" => serde_json::Value::Null,
+                                v => v
+                                    .parse::<f64>()
+                                    .ok()
+                                    .and_then(serde_json::Number::from_f64)
+                                    .map_or(serde_json::Value::String(v.into()), serde_json::Value::Number),
+                            };
+                            (h.clone(), v)
+                        });
+                        serde_json::Value::Object(m.collect())
+                    })
+                    .collect();
+                serde_json::to_string_pretty(&objs).ok()?
+            }
+            'm' => {
+                let line = |r: &Vec<String>| format!("| {} |", r.iter().map(|v| v.replace('|', "\\|").replace('\n', " ")).collect::<Vec<_>>().join(" | "));
+                let sep = format!("|{}|", vec!["---"; t.headers.len()].join("|"));
+                std::iter::once(line(&t.headers)).chain([sep]).chain(rows().map(line)).collect::<Vec<_>>().join("\n") + "\n"
+            }
+            _ => return None,
+        })
+    }
+
+    /// Asks where to export the results in the format with menu key `key`.
+    fn open_export(&mut self, key: char) {
+        let ext = match db::FORMATS.iter().find(|f| f.key == key) {
+            Some(f) => f.ext,
+            None if key == 'm' => "md",
+            None => return,
+        };
+        if self.result().is_none() {
+            self.status = Err("nothing to export".into());
+            return;
+        }
+        let name = self.result_source().map_or("results".into(), |(_, n)| n);
+        let path = format!("{name}-{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+        self.popup = Some(Popup::Export { fmt_key: key, input: input(&path) });
+    }
+
+    /// Writes the visible (filtered, sorted) rows to `path`.
+    fn export(&mut self, key: char, path: &str) {
+        let Some(r) = self.result() else { return };
+        let rows = self.res_rows.iter().map(|&i| &r.table.rows[i]);
+        let res = match db::FORMATS.iter().find(|f| f.key == key) {
+            Some(fmt) => db::export(&r.table, &r.kinds, rows, fmt, path),
+            None => std::fs::write(path, self.export_text('m').unwrap_or_default()).map(|()| self.res_rows.len()).map_err(Into::into),
+        };
+        self.status = match res {
+            Ok(n) => Ok(format!("exported {n} rows to {path}")),
+            Err(e) => err(e),
+        };
+    }
+
+    /// Bracketed paste: text for the focused input, else dropped files to import.
+    fn on_paste(&mut self, text: String) {
+        if let Some(Popup::TableForm(form)) = &mut self.popup {
+            // Tabs move between fields as typed; line breaks are dropped.
+            for c in text.chars().filter(|c| !matches!(c, '\r' | '\n')) {
+                form.on_key(KeyEvent::from(if c == '\t' { KeyCode::Tab } else { KeyCode::Char(c) }));
+            }
+            return;
+        }
+        if let Some(inp) = self.popup.as_mut().and_then(Popup::input_mut) {
+            inp.insert_str(text.replace(['\r', '\n'], ""));
+        } else if self.popup.is_none() && self.pane == Pane::Query && self.mode == Mode::Insert {
+            self.editor.insert_str(text);
+        } else {
+            self.import_files(&text);
+        }
+    }
+
+    /// Whether the connection can import files: idle and DuckDB.
+    fn can_import(&mut self) -> bool {
+        let Some(db) = self.idle_db() else { return false };
+        let duck = db.is_duckdb();
+        if !duck {
+            self.status = Err("importing files needs a DuckDB connection".into());
+        }
+        duck
+    }
+
+    /// Queues the data files among dropped or typed paths and asks for the first one's table name.
+    fn import_files(&mut self, text: &str) {
+        let paths = dropped_paths(text);
+        let files: VecDeque<String> = paths.iter().filter(|p| std::path::Path::new(p).is_file() && db::format_for_path(p).is_some()).cloned().collect();
+        if files.is_empty() {
+            self.status = Err("pasted text isn't a data file (csv/tsv/json/ndjson/parquet/xlsx)".into());
+        } else if self.can_import() {
+            let skipped = paths.len() - files.len();
+            self.import_queue = files;
+            self.import_plan.clear();
+            self.next_import();
+            if skipped > 0 {
+                self.status = Ok(format!("skipped {skipped} dropped path(s) that aren't data files"));
+            }
+        }
+    }
+
+    /// Asks for the next queued file's table name, or imports every named file once none are left.
+    fn next_import(&mut self) {
+        if let Some(path) = self.import_queue.front() {
+            self.popup = Some(Popup::ImportName(input(&table_name(path))));
+            return;
+        }
+        let plan = std::mem::take(&mut self.import_plan);
+        let fmts: Vec<_> = plan.iter().filter_map(|(path, name)| Some((path, name, db::format_for_path(path)?))).collect();
+        let exts: BTreeSet<&str> = fmts.iter().filter_map(|(_, _, fmt)| fmt.extension).collect();
+        for ext in exts {
+            let Some(db) = self.idle_db() else { return };
+            if let Err(e) = db.query(&format!("INSTALL {ext}")).and_then(|_| db.query(&format!("LOAD {ext}"))) {
+                self.status = err(e);
+                return;
+            }
+        }
+        let script: Vec<String> =
+            fmts.iter().map(|(path, name, fmt)| format!("CREATE TABLE {} AS SELECT * FROM {}({})", db::ident(name), fmt.reader, db::lit(path))).collect();
+        self.execute(Some(script.join(";\n")));
+    }
+
+    fn on_results(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let last = self.res_rows.len().saturating_sub(1);
+        let last_col = self.table().headers.len().saturating_sub(1);
+        let tabs = self.results.len();
+        let (page, half) = (self.res_height.max(1), (self.res_height / 2).max(1));
+        match key.code {
+            KeyCode::Char('d') if ctrl => self.res_sel = (self.res_sel + half).min(last),
+            KeyCode::Char('u') if ctrl => self.res_sel = self.res_sel.saturating_sub(half),
+            KeyCode::Char('f') if ctrl => self.res_sel = (self.res_sel + page).min(last),
+            KeyCode::Char('b') if ctrl => self.res_sel = self.res_sel.saturating_sub(page),
+            _ if ctrl => return false,
+            KeyCode::Char('L' | ']') | KeyCode::Tab if tabs > 1 => self.select_tab((self.res_tab + 1) % tabs),
+            KeyCode::Char('H' | '[') | KeyCode::BackTab if tabs > 1 => self.select_tab((self.res_tab + tabs - 1) % tabs),
+            KeyCode::Char('j') | KeyCode::Down => self.res_sel = (self.res_sel + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => self.res_sel = self.res_sel.saturating_sub(1),
+            KeyCode::Char('l' | 'w') | KeyCode::Right => self.res_col = (self.res_col + 1).min(last_col),
+            KeyCode::Char('h' | 'b') | KeyCode::Left => self.res_col = self.res_col.saturating_sub(1),
+            KeyCode::PageDown => self.res_sel = (self.res_sel + page).min(last),
+            KeyCode::PageUp => self.res_sel = self.res_sel.saturating_sub(page),
+            KeyCode::Char('G') | KeyCode::End => self.res_sel = last,
+            KeyCode::Home => self.res_sel = 0,
+            KeyCode::Char('0' | '^') => self.res_col = 0,
+            KeyCode::Char('$') => self.res_col = last_col,
+            KeyCode::Char('g') => self.pending = Some(Pending::ResultsG),
+            KeyCode::Char('y') => self.pending = Some(Pending::ResultsY),
+            KeyCode::Char('/') => self.res_filtering = true,
+            KeyCode::Char('u') => self.write_dml('u'),
+            KeyCode::Char('d') => self.write_dml('d'),
+            KeyCode::Char('i') => self.write_dml('i'),
+            KeyCode::Char('f' | 'F') if !self.table().headers.is_empty() => self.popup = Some(Popup::Columns { input: input(""), sel: 0 }),
+            KeyCode::Char('s') if !self.table().headers.is_empty() => {
+                let asc = self.sort != Some((self.res_col, true));
+                self.sort = Some((self.res_col, asc));
+                self.apply_res_filter();
+            }
+            KeyCode::Char('S') => {
+                self.sort = None;
+                self.apply_res_filter();
+            }
+            // First clears an error, revealing the tabs that ran before it, then the results.
+            KeyCode::Char('x') if self.error.is_some() => self.error = None,
+            KeyCode::Char('x') => {
+                self.results.clear();
+                self.select_tab(0);
+            }
+            KeyCode::Char('v' | 'V') | KeyCode::Enter => {
+                let Some(&r) = self.res_rows.get(self.res_sel) else { return true };
+                let t = self.table();
+                let Some(value) = t.rows[r].get(self.res_col).cloned() else { return true };
+                self.popup = Some(Popup::Value { column: t.headers[self.res_col].clone(), value });
+            }
+            KeyCode::Esc if !self.res_filter.is_empty() => {
+                self.res_filter.clear();
+                self.apply_res_filter();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // ---- popups ----
+
+    fn on_popup(&mut self, mut p: Popup, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let up = matches!(key.code, KeyCode::Up) || (ctrl && matches!(key.code, KeyCode::Char('k' | 'p')));
+        let down = matches!(key.code, KeyCode::Down) || (ctrl && matches!(key.code, KeyCode::Char('j' | 'n')));
+        if let Popup::Keymaps { capture: capture @ Some(_), .. } = &mut p {
+            let (ctx, rhs) = capture.take().unwrap_or_default();
+            if key.code != KeyCode::Esc {
+                self.status = match self.keymap.set(&ctx, &key, &rhs) {
+                    Ok(()) => Ok(format!("{ctx}: {} now does {rhs}", crate::keymap::show(&key))),
+                    Err(e) => err(e),
+                };
+            }
+            self.popup = Some(p);
+            return;
+        }
+        if key.code == KeyCode::Esc && !matches!(p, Popup::Queries { filtering: true, .. }) {
+            if let Popup::Themes { before, .. } = p {
+                theme::set(before);
+            }
+            if matches!(p, Popup::ImportName(_)) {
+                self.import_queue.clear();
+                self.import_plan.clear();
+                self.status = Ok("import cancelled".into());
+            }
+            return;
+        }
+        if let Popup::TableForm(form) = &mut p {
+            if key.code != KeyCode::Enter {
+                form.on_key(key);
+                self.popup = Some(p);
+                return;
+            }
+            let Some(db) = self.idle_db() else { return };
+            match form.sql(&**db) {
+                Ok(sql) => self.popup = Some(Popup::Confirm { message: format!("{sql}\n\nRun it? (y/n)"), action: ConfirmAction::RunSql(sql) }),
+                Err(e) => {
+                    form.error = Some(e);
+                    self.popup = Some(p);
+                }
+            }
+            return;
+        }
+        match &mut p {
+            Popup::Keymaps { input: inp, sel, capture } => {
+                let needle = inp.lines()[0].clone();
+                let rows = self.keymap_rows(&needle);
+                match key.code {
+                    _ if down => *sel = (*sel + 1).min(rows.len().saturating_sub(1)),
+                    _ if up => *sel = sel.saturating_sub(1),
+                    KeyCode::Enter => match rows.get(*sel) {
+                        Some(KeyRow { ctx, keys, rhs: Some(rhs), .. }) => {
+                            *capture = Some((ctx.clone(), rhs.clone()));
+                            self.status = Ok(format!("press the new key for {keys} ({ctx}); esc cancels"));
+                        }
+                        Some(_) => self.status = Ok("ctrl+x removes this mapping".into()),
+                        None => {}
+                    },
+                    KeyCode::Char('x') if ctrl => {
+                        if let Some(KeyRow { ctx, keys, rhs: None, .. }) = rows.get(*sel) {
+                            self.status = match self.keymap.remove(ctx, keys) {
+                                Ok(()) => Ok(format!("removed {ctx} mapping {keys}")),
+                                Err(e) => err(e),
+                            };
+                        }
+                    }
+                    _ => {
+                        inp.input(key);
+                        *sel = 0;
+                    }
+                }
+            }
+            Popup::MoveTo { schema, table, dests, sel } => match key.code {
+                _ if down || key.code == KeyCode::Char('j') => *sel = (*sel + 1).min(dests.len() - 1),
+                _ if up || key.code == KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                KeyCode::Enter => {
+                    let (schema, table) = (schema.clone(), table.clone());
+                    match dests[*sel].1.clone() {
+                        Dest::Database(to) => {
+                            let Some(db) = self.idle_db() else { return };
+                            match db.move_table_sql(&schema, &table, &to) {
+                                Ok(sql) => self.popup = Some(Popup::Confirm { message: format!("{sql}\n\nRun it? (y/n)"), action: ConfirmAction::RunSql(sql) }),
+                                Err(e) => self.status = err(e),
+                            }
+                        }
+                        Dest::Conn(conn) => {
+                            let message = format!(
+                                "Copy {schema}.{table} to {}?\n\nCreates {table} there with the nearest column types and the primary key, and copies every row. The original stays.\n\nRun it? (y/n)",
+                                self.conns[conn].name
+                            );
+                            self.popup = Some(Popup::Confirm { message, action: ConfirmAction::CopyTo { schema, table, conn } });
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            },
+            Popup::Themes { sel, .. } => {
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => *sel = (*sel + 1).min(theme::THEMES.len() - 1),
+                    KeyCode::Char('k') | KeyCode::Up => *sel = sel.saturating_sub(1),
+                    KeyCode::Char('g') => *sel = 0,
+                    KeyCode::Char('G') => *sel = theme::THEMES.len() - 1,
+                    KeyCode::Enter => return self.set_theme(*sel),
+                    _ => {}
+                }
+                theme::set(*sel);
+            }
+            Popup::Help { section, scroll } => {
+                let n = HELP_SECTIONS.len();
+                let half = (self.help_height / 2).max(1);
+                match key.code {
+                    KeyCode::Char('q') => return,
+                    KeyCode::Char('d') if ctrl => *scroll = scroll.saturating_add(half),
+                    KeyCode::Char('u') if ctrl => *scroll = scroll.saturating_sub(half),
+                    KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
+                    KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Char('g') => *scroll = 0,
+                    // Drawing clamps this to the last screenful.
+                    KeyCode::Char('G') => *scroll = u16::MAX,
+                    KeyCode::Char('l' | ']') | KeyCode::Right | KeyCode::Tab => (*section, *scroll) = ((*section + 1) % n, 0),
+                    KeyCode::Char('h' | '[') | KeyCode::Left | KeyCode::BackTab => (*section, *scroll) = ((*section + n - 1) % n, 0),
+                    KeyCode::Char(c @ '1'..='9') if (c as usize - '1' as usize) < n => (*section, *scroll) = (c as usize - '1' as usize, 0),
+                    _ => {}
+                }
+            }
+            Popup::Value { value, .. } => match key.code {
+                KeyCode::Char('y') => return self.copy(value.clone()),
+                KeyCode::Char('q') => return,
+                _ => {}
+            },
+            Popup::Confirm { action, .. } => {
+                if key.code != KeyCode::Char('y') {
+                    return;
+                }
+                match action {
+                    ConfirmAction::RunSql(sql) => {
+                        let sql = std::mem::take(sql);
+                        if self.idle_db().is_some() {
+                            self.execute(Some(sql));
+                        }
+                    }
+                    ConfirmAction::CopyTo { schema, table, conn } => {
+                        let (schema, table, conn) = (std::mem::take(schema), std::mem::take(table), *conn);
+                        self.copy_to(schema, table, conn);
+                    }
+                    &mut ConfirmAction::DeleteConnection(i) => {
+                        if self.active == Some(i) {
+                            self.disconnect();
+                        }
+                        if let Some(a) = self.active.as_mut().filter(|a| **a > i) {
+                            *a -= 1;
+                        }
+                        let c = self.conns.remove(i);
+                        self.save_conns();
+                        self.status = Ok(format!("deleted {}", c.name));
+                        self.tree_sel = self.tree_sel.min(self.tree_items().len().saturating_sub(1));
+                    }
+                }
+                return;
+            }
+            Popup::TableForm(_) => {} // handled above
+            Popup::ObjectPrompt { input: inp, op, .. } => {
+                if key.code != KeyCode::Enter {
+                    inp.input(key);
+                } else {
+                    let text = inp.lines()[0].trim().to_string();
+                    if !text.is_empty() {
+                        self.run_object_op(op, &text);
+                    }
+                    return;
+                }
+            }
+            Popup::Queries { library, sel, filter, filtering } => {
+                let library = *library;
+                if *filtering {
+                    match key.code {
+                        KeyCode::Char(c) => filter.push(c),
+                        KeyCode::Backspace => _ = filter.pop(),
+                        KeyCode::Esc => {
+                            filter.clear();
+                            *filtering = false;
+                        }
+                        KeyCode::Enter => *filtering = false,
+                        _ => {}
+                    }
+                    *sel = 0;
+                } else {
+                    let items = self.query_items(library, filter);
+                    let Some(item) = items.get(*sel) else {
+                        if key.code == KeyCode::Char('/') {
+                            *filtering = true;
+                            self.popup = Some(p);
+                        }
+                        return;
+                    };
+                    match key.code {
+                        KeyCode::Char('q') => return,
+                        KeyCode::Char('j') => *sel = (*sel + 1).min(items.len() - 1),
+                        KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                        _ if down => *sel = (*sel + 1).min(items.len() - 1),
+                        _ if up => *sel = sel.saturating_sub(1),
+                        KeyCode::Char('/') => *filtering = true,
+                        KeyCode::Enter => {
+                            let (sql, name) = (item.sql.clone(), item.key.clone());
+                            self.set_query(&sql);
+                            self.doc_name = library.then_some(name);
+                            self.focus(Pane::Query);
+                            return;
+                        }
+                        KeyCode::Char('d') => {
+                            let conn = self.conn_name().unwrap_or_default();
+                            let key = item.key.clone();
+                            let res = if library {
+                                self.saved.entry(conn).or_default().remove(&key);
+                                crate::save_saved(&self.saved)
+                            } else {
+                                self.history.entry(conn).or_default().retain(|e| e.sql != key);
+                                crate::save_history(&self.history)
+                            };
+                            if let Err(e) = res {
+                                self.status = err(e);
+                            }
+                            if items.len() == 1 {
+                                return;
+                            }
+                            *sel = (*sel).min(items.len() - 2);
+                        }
+                        KeyCode::Char('*') if !library => {
+                            let conn = self.conn_name().unwrap_or_default();
+                            if let Some(e) = self.history.entry(conn).or_default().iter_mut().find(|e| e.sql == item.key) {
+                                e.starred = !e.starred;
+                            }
+                            if let Err(e) = crate::save_history(&self.history) {
+                                self.status = err(e);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Popup::SaveAs(inp) | Popup::Search(inp) if key.code == KeyCode::Enter => {
+                let text = inp.lines()[0].trim().to_string();
+                let search = matches!(p, Popup::Search(_));
+                if text.is_empty() {
+                } else if search {
+                    self.search(&text);
+                } else {
+                    self.save_doc(text);
+                }
+                return;
+            }
+            Popup::SaveAs(inp) | Popup::Search(inp) => _ = inp.input(key),
+            Popup::Export { input: inp, .. } | Popup::ImportName(inp) | Popup::ImportPath(inp) if key.code != KeyCode::Enter => _ = inp.input(key),
+            Popup::Export { fmt_key, input: inp } => {
+                let path = dropped_path(&inp.lines()[0]);
+                if !path.is_empty() {
+                    self.export(*fmt_key, &path);
+                }
+                return;
+            }
+            Popup::ImportName(inp) => {
+                let name = inp.lines()[0].trim().to_string();
+                if !name.is_empty()
+                    && let Some(path) = self.import_queue.pop_front()
+                {
+                    self.import_plan.push((path, name));
+                    return self.next_import();
+                }
+            }
+            Popup::ImportPath(inp) => {
+                let text = inp.lines()[0].clone();
+                if !text.trim().is_empty() {
+                    self.import_files(&text);
+                }
+                return;
+            }
+            Popup::Columns { input: inp, sel } => match key.code {
+                _ if down => *sel += 1,
+                _ if up => *sel = sel.saturating_sub(1),
+                KeyCode::Enter => {
+                    if let Some(&c) = self.column_matches(&inp.lines()[0]).get(*sel) {
+                        self.res_col = c;
+                    }
+                    return;
+                }
+                _ => {
+                    inp.input(key);
+                    *sel = 0;
+                }
+            },
+            Popup::Finder { input: inp, sel } => match key.code {
+                _ if down => *sel += 1,
+                _ if up => *sel = sel.saturating_sub(1),
+                KeyCode::Enter => {
+                    if let Some(&t) = self.finder_matches(&inp.lines()[0]).get(*sel) {
+                        self.reveal(t);
+                    }
+                    return;
+                }
+                _ => {
+                    inp.input(key);
+                    *sel = 0;
+                }
+            },
+            Popup::Picker { input: inp, sel } => match key.code {
+                _ if down => *sel += 1,
+                _ if up => *sel = sel.saturating_sub(1),
+                KeyCode::Enter => {
+                    let text = inp.lines()[0].trim().to_string();
+                    let saved = self.picker_matches(&text);
+                    let found = self.found_matches(&text);
+                    if let Some(&i) = saved.get(*sel) {
+                        self.disconnect();
+                        self.connect(i);
+                        return;
+                    }
+                    if let Some(&i) = found.get(*sel - saved.len()) {
+                        let f = &self.found[i];
+                        if f.ready {
+                            return self.connect_new(f.url.clone(), f.label.clone());
+                        }
+                        // Cloud listings have no password: put the URL in the input to finish, then pick Connect to.
+                        *inp = input(&f.url);
+                        *sel = usize::MAX;
+                        self.status = Ok("add the password to the URL, then pick Connect to".into());
+                    } else if !text.is_empty() {
+                        // The extra "Connect to:" row: open the typed address and save it, like the add prompt.
+                        let name = conn_name(&text);
+                        return self.connect_new(text, name);
+                    }
+                }
+                _ => {
+                    inp.input(key);
+                    *sel = 0;
+                }
+            },
+            Popup::Command(inp) => {
+                if key.code != KeyCode::Enter {
+                    inp.input(key);
+                } else {
+                    match inp.lines()[0].trim() {
+                        "q" | "q!" | "qa" | "qa!" | "quit" => self.quit = true,
+                        "w" => self.save(),
+                        "wq" => {
+                            self.save();
+                            self.quit = true;
+                        }
+                        "help" | "h" => self.popup = Some(Popup::Help { section: 0, scroll: 0 }),
+                        "colorscheme" | "colo" => self.popup = Some(Popup::Themes { sel: theme::index(), before: theme::index() }),
+                        cmd if cmd.starts_with("colo") && cmd.contains(' ') => {
+                            let name = cmd.split_once(' ').map_or("", |(_, n)| n);
+                            match theme::find(name) {
+                                Some(i) => self.set_theme(i),
+                                None => self.status = Err(format!("no colorscheme {name:?}; :colorscheme lists them")),
+                            }
+                        }
+                        "" => {}
+                        other => self.status = Err(format!("unknown command :{other}")),
+                    }
+                    return;
+                }
+            }
+            Popup::Prompt { input: inp, name, editing } => {
+                if key.code != KeyCode::Enter {
+                    inp.input(key);
+                } else {
+                    let text = inp.lines()[0].trim().to_string();
+                    if text.is_empty() {
+                    } else if name.is_none() {
+                        let url = editing.map(|i| crate::secrets::load(&self.conns[i].name, &self.conns[i].url)).unwrap_or_default();
+                        *name = Some(text);
+                        *inp = input(&url);
+                    } else {
+                        // Only store connections that actually open, so typos don't get saved.
+                        match db::open_with_notes(&text) {
+                            Ok((db, notes)) => {
+                                let conn = Conn { name: name.take().unwrap(), url: text, saved: true };
+                                let i = match *editing {
+                                    Some(i) => {
+                                        self.conns[i] = conn;
+                                        i
+                                    }
+                                    None => {
+                                        self.conns.push(conn);
+                                        self.conns.len() - 1
+                                    }
+                                };
+                                self.save_conns();
+                                self.disconnect();
+                                self.adopt(i, db, &notes);
+                                return;
+                            }
+                            Err(e) => self.status = err(e),
+                        }
+                    }
+                }
+            }
+        }
+        self.popup = Some(p);
+    }
+
+    fn picker_matches(&self, needle: &str) -> Vec<usize> {
+        (0..self.conns.len()).filter(|&i| fuzzy(needle, &self.conns[i].name)).collect()
+    }
+
+    /// Found databases matching the filter, leaving out ones already saved.
+    fn found_matches(&self, needle: &str) -> Vec<usize> {
+        (0..self.found.len())
+            .filter(|&i| {
+                let f = &self.found[i];
+                fuzzy(needle, &format!("{} {}", f.source, f.label))
+                    && self.conns.iter().all(|c| crate::secrets::strip(&c.url).0 != crate::secrets::strip(&f.url).0)
+            })
+            .collect()
+    }
+
+    /// Switches to theme `i` and remembers it.
+    fn set_theme(&mut self, i: usize) {
+        theme::set(i);
+        let name = theme::get().name;
+        self.settings.theme = name.into();
+        self.status = match crate::save_settings(&self.settings) {
+            Ok(()) => Ok(format!("colorscheme {name}")),
+            Err(e) => err(e),
+        };
+    }
+
+    fn toggle_vim(&mut self) {
+        self.settings.vim = !self.settings.vim;
+        self.mode = if self.settings.vim { Mode::Normal } else { Mode::Insert };
+        let state = if self.settings.vim { "on" } else { "off: the query editor always types; alt+e/r leave it, ctrl+enter runs" };
+        self.status = match crate::save_settings(&self.settings) {
+            Ok(()) => Ok(format!("vim mode {state}")),
+            Err(e) => err(e),
+        };
+    }
+
+    /// Which keymaps.json context a key arrives in.
+    fn key_context(&self) -> &'static str {
+        match (self.pane, self.mode) {
+            (Pane::Explorer, _) => "explorer",
+            (Pane::Results, _) => "results",
+            (Pane::Query, _) if !self.settings.vim => "insert",
+            (Pane::Query, Mode::Insert) => "insert",
+            (Pane::Query, Mode::Visual | Mode::VisualLine) => "visual",
+            (Pane::Query, Mode::Normal) => "normal",
+        }
+    }
+
+    /// Rows of the keymaps screen: your mappings, then every built-in key the help pages list that can be mapped.
+    fn keymap_rows(&self, needle: &str) -> Vec<KeyRow> {
+        let mut rows = vec![];
+        for (ctx, keys) in &self.keymap.file {
+            for (lhs, rhs) in keys {
+                rows.push(KeyRow { ctx: ctx.clone(), keys: lhs.clone(), desc: format!("mapped to {rhs}"), rhs: None });
+            }
+        }
+        for section in HELP_SECTIONS {
+            let ctx = match section.title {
+                "Explorer" => "explorer",
+                "Results" => "results",
+                "Query editor" => "normal",
+                "Getting started" | "Leader menu" => "global",
+                _ => continue,
+            };
+            for line in section.lines {
+                let HelpLine::Key(keys, desc) = line else { continue };
+                for alt in keys.split("  ") {
+                    if let Some(rhs) = crate::keymap::from_help(alt) {
+                        rows.push(KeyRow { ctx: ctx.into(), keys: alt.into(), desc: desc.to_string(), rhs: Some(rhs) });
+                    }
+                }
+            }
+        }
+        rows.retain(|r| fuzzy(needle, &format!("{} {} {}", r.ctx, r.keys, r.desc)));
+        rows
+    }
+
+    fn open_picker(&mut self) {
+        self.popup = Some(Popup::Picker { input: input(""), sel: 0 });
+        // Docker answers fast; the cloud CLIs can take seconds, so their rows arrive later.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            _ = tx.send(crate::discover::docker());
+            _ = tx.send(crate::discover::cloud());
+        });
+        self.found.clear();
+        self.found_rx = Some(rx);
+    }
+
+    /// Opens a URL that isn't saved yet and, if it works, saves it under `base` (made unique) and switches to it.
+    fn connect_new(&mut self, url: String, base: String) {
+        match db::open_with_notes(&url) {
+            Ok((db, notes)) => {
+                let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|n| self.conns.iter().all(|c| &c.name != n)).unwrap();
+                self.conns.push(Conn { name, url, saved: true });
+                self.save_conns();
+                self.disconnect();
+                self.adopt(self.conns.len() - 1, db, &notes);
+            }
+            Err(e) => self.status = err(e),
+        }
+    }
+
+    // ---- drawing ----
+
+    fn draw(&mut self, f: &mut Frame) {
+        f.render_widget(Block::new().style(base_style()), f.area());
+        let [main, status, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(1)]).areas(f.area());
+        if self.maximized {
+            match self.pane {
+                Pane::Explorer => self.draw_tree(f, main),
+                Pane::Query => self.draw_editor(f, main),
+                Pane::Results => self.draw_results(f, main),
+            }
+        } else {
+            let right = if self.show_explorer {
+                let [left, right] = Layout::horizontal([Constraint::Percentage(25), Constraint::Percentage(75)]).areas(main);
+                self.draw_tree(f, left);
+                right
+            } else {
+                main
+            };
+            let [ed, res] = Layout::vertical([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(right);
+            self.draw_editor(f, ed);
+            self.draw_results(f, res);
+        }
+        self.draw_completion(f);
+        self.draw_status(f, status);
+        self.draw_footer(f, footer);
+        if let Some(menu) = self.pending.and_then(Pending::menu) {
+            draw_menu(f, main, menu);
+        }
+        self.draw_popup(f, main);
+    }
+
+    fn draw_status(&self, f: &mut Frame, area: Rect) {
+        let (badge, color) = match (self.pane, self.mode) {
+            (Pane::Query, _) if !self.settings.vim => ("EDIT", theme::get().ok),
+            (Pane::Query, Mode::Normal) => ("NORMAL", theme::get().normal),
+            (Pane::Query, Mode::Insert) => ("INSERT", theme::get().ok),
+            (Pane::Query, _) => ("VISUAL", theme::get().special),
+            (Pane::Explorer, _) => ("EXPLORER", theme::get().accent),
+            (Pane::Results, _) => ("RESULTS", theme::get().warn),
+        };
+        let conn = self.conn_name().unwrap_or("not connected".into());
+        let mut spans = vec![Span::styled(format!(" {badge} "), Style::new().fg(theme::get().on_badge).bg(color).bold()), format!(" {conn} ").bold()];
+        if let Some(name) = &self.doc_name {
+            spans.push(format!("[{name}] ").fg(theme::get().muted));
+        }
+        if let Some(run) = &self.running {
+            let secs = run.started.elapsed().as_secs_f32();
+            let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(secs * 10.0) as usize % 10];
+            spans.push(format!("{spin} running {secs:.1}s · esc to cancel").fg(theme::get().warn));
+        } else {
+            match &self.status {
+                Ok(s) if !s.is_empty() => spans.push(s.clone().fg(theme::get().ok)),
+                Err(e) => spans.push(e.clone().fg(theme::get().error)),
+                _ => {}
+            }
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn hints(&self) -> &'static [(&'static str, &'static str)] {
+        if self.tree_filtering || self.res_filtering {
+            return &[("type", "filter"), ("enter", "keep"), ("esc", "clear")];
+        }
+        match (self.pane, self.mode) {
+            (Pane::Explorer, _) if matches!(self.tree_items().get(self.tree_sel), Some(Item::Obj(_))) => &[
+                ("enter", "preview"),
+                ("l", "expand"),
+                ("r", "rename"),
+                ("d", "drop"),
+                ("c", "copy"),
+                ("m", "move"),
+                ("a", "add col"),
+                ("y/Y", "copy name"),
+                ("K", "ddl"),
+                ("S", "summarize"),
+                ("?", "help"),
+            ],
+            (Pane::Explorer, _) if matches!(self.tree_items().get(self.tree_sel), Some(Item::Column(..))) => {
+                &[("r", "rename"), ("d", "drop"), ("t", "type"), ("y/Y", "copy name"), ("h", "back"), ("?", "help")]
+            }
+            (Pane::Explorer, _) => &[
+                ("enter", "preview"),
+                ("l", "expand"),
+                ("h", "back"),
+                ("s", "select"),
+                ("S", "summarize"),
+                ("/", "filter"),
+                ("a", "add conn"),
+                ("r", "rename"),
+                ("d", "delete"),
+                ("R", "refresh"),
+                ("ctrl+l", "→ query"),
+                ("space", "menu"),
+                ("?", "help"),
+            ],
+            (Pane::Query, Mode::Normal) => &[
+                ("i", "insert"),
+                ("enter", "run"),
+                ("space cf", "format"),
+                ("/", "search"),
+                ("gcc", "comment"),
+                ("⌫", "history"),
+                ("ctrl+s", "save"),
+                ("ctrl+h", "← explorer"),
+                ("ctrl+j", "↓ results"),
+                ("space", "menu"),
+            ],
+            (Pane::Query, Mode::Insert) => &[("esc/jj", "normal"), ("ctrl+enter", "run"), ("cmd+enter", "format"), ("tab", "complete"), ("ctrl+s", "save")],
+            (Pane::Query, _) => {
+                &[("y", "copy"), ("d", "cut"), ("c", "change"), ("> <", "indent"), ("gc", "comment"), ("enter", "run selection"), ("esc", "cancel")]
+            }
+            (Pane::Results, _) => &[
+                ("hjkl", "move"),
+                ("H/L", "result tab"),
+                ("u", "update"),
+                ("d", "delete"),
+                ("i", "insert"),
+                ("/", "filter"),
+                ("s", "sort"),
+                ("f", "column"),
+                ("v", "view"),
+                ("y", "copy/export…"),
+                ("space x", "export"),
+                ("ctrl+k", "↑ query"),
+                ("?", "help"),
+            ],
+        }
+    }
+
+    fn draw_footer(&self, f: &mut Frame, area: Rect) {
+        let mut spans = vec![];
+        for (k, label) in self.hints() {
+            spans.push(Span::styled(format!(" {k} "), Style::new().fg(theme::get().on_badge).bg(theme::get().key_bg)));
+            spans.push(format!(" {label}  ").fg(theme::get().muted));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn draw_tree(&self, f: &mut Frame, area: Rect) {
+        let focused = self.pane == Pane::Explorer;
+        let title = if self.tree_filtering || !self.tree_filter.is_empty() { format!(" Explorer /{} ", self.tree_filter) } else { " Explorer ".into() };
+        let block = Block::bordered().title(title).border_style(border(focused));
+        if self.conns.is_empty() {
+            let text = "No connections.\n\nPress a to add one\n(a .duckdb/.sqlite file path,\nor a postgres://, mysql://, sqlserver://... URL),\nor space d c to pick a Docker container.";
+            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block), area);
+            return;
+        }
+        let items: Vec<Line> = self
+            .tree_items()
+            .into_iter()
+            .map(|it| match it {
+                Item::Conn(i) => {
+                    let active = self.active == Some(i);
+                    let icon = if active { if self.expanded { "▾ ● " } else { "▸ ● " } } else { "  ○ " };
+                    let style = if active { Style::new().fg(theme::get().ok).bold() } else { Style::new() };
+                    Line::from(vec![Span::styled(icon, style), Span::styled(self.conns[i].name.clone(), style)])
+                }
+                Item::Databases => {
+                    let arrow = if self.databases_open { "▾" } else { "▸" };
+                    Line::from(vec![
+                        format!("  {arrow} Databases").fg(theme::get().warn),
+                        format!(" {} · {}", self.databases.0.len(), self.databases.1).fg(theme::get().muted),
+                    ])
+                }
+                Item::Database(d) => {
+                    let name = &self.databases.0[d];
+                    if *name == self.databases.1 { Line::from(format!("    ● {name}")).fg(theme::get().ok) } else { Line::from(format!("    · {name}")) }
+                }
+                Item::Folder(k) => {
+                    let n = self.objects.iter().filter(|o| o.kind == k).count();
+                    let arrow = if self.open_folders.contains(&k) || !self.tree_filter.is_empty() { "▾" } else { "▸" };
+                    Line::from(vec![format!("  {arrow} {}", k.folder()).fg(theme::get().warn), format!(" {n}").fg(theme::get().muted)])
+                }
+                Item::Obj(t) => {
+                    let n = &self.objects[t];
+                    let arrow = match (n.kind.is_relation(), n.columns.is_some()) {
+                        (false, _) => "·",
+                        (true, true) => "▾",
+                        (true, false) => "▸",
+                    };
+                    let name = if matches!(n.schema.as_str(), "main" | "public" | "dbo") { n.name.clone() } else { format!("{}.{}", n.schema, n.name) };
+                    Line::from(format!("    {arrow} {name}"))
+                }
+                Item::Column(t, c) => {
+                    let (name, ty) = &self.objects[t].columns.as_ref().unwrap()[c];
+                    let mut line = Line::from(format!("        {name} {ty}")).fg(theme::get().muted);
+                    if self.objects[t].pk.contains(name) {
+                        line.push_span(" pk".fg(theme::get().warn));
+                    }
+                    line
+                }
+            })
+            .collect();
+        let hl = if focused { Style::new().reversed() } else { Style::new() };
+        let mut state = ListState::default().with_selected(Some(self.tree_sel.min(items.len().saturating_sub(1))));
+        f.render_stateful_widget(List::new(items).block(block).highlight_style(hl), area, &mut state);
+    }
+
+    fn draw_editor(&mut self, f: &mut Frame, area: Rect) {
+        let focused = self.pane == Pane::Query;
+        self.editor_area = area;
+        let title = match &self.doc_name {
+            Some(n) => format!(" Query — {n} "),
+            None => " Query ".into(),
+        };
+        self.editor.set_block(Block::bordered().title(title).border_style(border(focused)));
+        let cursor = match (focused, self.mode) {
+            (false, _) => Style::new(),
+            (true, Mode::Insert) => Style::new().add_modifier(Modifier::UNDERLINED | Modifier::REVERSED),
+            (true, _) => Style::new().reversed(),
+        };
+        self.editor.set_cursor_style(cursor);
+        self.editor.set_cursor_line_style(Style::new());
+        f.render_widget(&self.editor, area);
+    }
+
+    fn draw_completion(&self, f: &mut Frame) {
+        let Some(c) = &self.completion else { return };
+        if self.pane != Pane::Query || self.mode != Mode::Insert {
+            return;
+        }
+        // shortcut: positions from the cursor's text coordinates, so the popup drifts if the editor has scrolled.
+        let (row, col) = self.editor.cursor();
+        let area = self.editor_area;
+        let screen = f.area();
+        let h = c.items.len().min(8) as u16 + 2;
+        let w = c.items.iter().map(|s| s.chars().count()).max().unwrap_or(0).clamp(12, 60) as u16 + 3; // leading space + borders
+        let x = (area.x + 1 + col.saturating_sub(c.prefix) as u16).min(screen.width.saturating_sub(w));
+        let below = area.y + 2 + row as u16;
+        let y = if below + h <= screen.height { below } else { (area.y + row as u16).saturating_sub(h) };
+        let r = Rect { x, y, width: w.min(screen.width), height: h.min(screen.height) };
+        let off = c.sel.saturating_sub(7);
+        let lines: Vec<Line> = c
+            .items
+            .iter()
+            .enumerate()
+            .skip(off)
+            .take(8)
+            .map(|(i, s)| {
+                let line = Line::from(format!(" {s}"));
+                if i == c.sel { line.reversed() } else { line }
+            })
+            .collect();
+        clear(f, r);
+        f.render_widget(Paragraph::new(lines).block(Block::bordered().border_style(border(true))), r);
+    }
+
+    fn draw_results(&mut self, f: &mut Frame, area: Rect) {
+        let focused = self.pane == Pane::Results;
+        if let Some(e) = &self.error {
+            let block = Block::bordered().title(" Error — x clear ").border_style(Style::new().fg(theme::get().error));
+            f.render_widget(Paragraph::new(e.as_str()).fg(theme::get().error).wrap(Wrap { trim: false }).block(block), area);
+            return;
+        }
+        let current = self.results.get(self.res_tab);
+        let t = current.map_or(&NO_TABLE, |r| &r.table);
+        self.res_height = area.height.saturating_sub(4) as usize; // borders + 2-line header
+        let height = self.res_height.max(1);
+        self.res_sel = self.res_sel.min(self.res_rows.len().saturating_sub(1));
+        if self.res_sel < self.res_off {
+            self.res_off = self.res_sel;
+        } else if self.res_sel >= self.res_off + height {
+            self.res_off = self.res_sel + 1 - height;
+        }
+        let kinds = current.map_or(&[][..], |r| &r.kinds);
+        let kind = |i: usize| kinds.get(i).map_or(ValueKind::Other, |c| c.1);
+        // Size each column from a sample of rows, its name and its type label.
+        let mut widths: Vec<usize> = (0..t.headers.len())
+            .map(|i| {
+                let label = kinds.get(i).map_or(0, |c| c.0.chars().count());
+                t.rows.iter().take(1000).map(|r| r[i].chars().count()).chain([t.headers[i].chars().count(), label]).max().unwrap().clamp(4, 40)
+            })
+            .collect();
+        let numeric = |i| matches!(kind(i), ValueKind::Integer | ValueKind::Float | ValueKind::Decimal);
+        let gutter = t.rows.len().max(1).to_string().len() + 1;
+        // Scroll columns so the cursor column is on screen; each column is padding(2) + separator(1) wide.
+        let inner = area.width.saturating_sub(2 + gutter as u16 + 1) as usize;
+        self.res_col_off = self.res_col_off.min(self.res_col);
+        while self.res_col_off < self.res_col && widths[self.res_col_off..=self.res_col].iter().map(|w| w + 3).sum::<usize>() > inner {
+            self.res_col_off += 1;
+        }
+        let cols = self.res_col_off.min(t.headers.len());
+        // Render only the columns that fit: overflowing Length constraints make ratatui squeeze the leading ones to zero.
+        let mut used = 0;
+        let last = (cols..t.headers.len()).take_while(|&i| {
+            used += widths[i] + 3;
+            used <= inner
+        });
+        let mut last = last.last().map_or(cols + 1, |i| i + 1).min(t.headers.len());
+        // Show the next column cut down to the leftover space, so it's clear more columns follow.
+        let rest = inner.saturating_sub(widths[cols..last].iter().map(|w| w + 3).sum::<usize>());
+        if last < t.headers.len() && rest >= 6 {
+            widths[last] = rest - 3;
+            last += 1;
+        }
+        let hidden = (cols, t.headers.len() - last);
+
+        let sep = || Cell::from("│").fg(theme::get().muted);
+        let fit = |s: &str, w: usize, right: bool| {
+            let s = s.replace(['\n', '\r', '\t'], " ");
+            // shortcut: counts chars, not display width, so wide CJK/emoji cells misalign; use unicode-width if that matters.
+            let s = if s.chars().count() > w { s.chars().take(w - 1).collect::<String>() + "…" } else { s };
+            if right { format!(" {s:>w$} ") } else { format!(" {s:<w$} ") }
+        };
+        let row_cells = |values: &[String], num: usize| {
+            let mut cells = vec![Cell::from(format!("{num:>w$}", w = gutter - 1)).fg(theme::get().muted), sep()];
+            for (i, v) in values.iter().enumerate().take(last).skip(cols) {
+                let text = fit(v, widths[i], numeric(i));
+                cells.push(if v == "NULL" { Cell::from(text).fg(theme::get().muted).italic() } else { Cell::from(text).style(kind_style(kind(i), v)) });
+                cells.push(sep());
+            }
+            cells
+        };
+        // Column name over its type, like DuckDB's CLI.
+        let mut header_cells = vec![Cell::from(""), sep()];
+        for (i, h) in t.headers.iter().enumerate().take(last).skip(cols) {
+            let label = kinds.get(i).map_or("", |c| c.0.as_str());
+            let name = Line::styled(fit(h, widths[i], false), Style::new().bold().fg(theme::get().accent));
+            let ty = Line::styled(fit(label, widths[i], false), Style::new().fg(theme::get().muted).italic());
+            header_cells.extend([Cell::from(Text::from(vec![name, ty])), Cell::from("│\n│").fg(theme::get().muted)]);
+        }
+        let header = Row::new(header_cells).height(2).style(Style::new().bg(theme::get().header_bg));
+        let end = (self.res_off + height).min(self.res_rows.len());
+        let rows = (self.res_off.min(end)..end).map(|i| {
+            let style = if i % 2 == 1 { Style::new().bg(theme::get().stripe_bg) } else { Style::new() };
+            Row::new(row_cells(&t.rows[self.res_rows[i]], self.res_rows[i] + 1)).style(style)
+        });
+        let mut constraints = vec![Constraint::Length(gutter as u16), Constraint::Length(1)];
+        for w in &widths[cols..last] {
+            constraints.extend([Constraint::Length(*w as u16 + 2), Constraint::Length(1)]);
+        }
+
+        let pos = if self.res_rows.is_empty() { 0 } else { self.res_sel + 1 };
+        let mut title = format!("{pos}/{} · {} cols ", self.res_rows.len(), t.headers.len());
+        if hidden != (0, 0) {
+            title += &format!(
+                "· {}{}–{} shown{} ",
+                if hidden.0 > 0 { "◂ " } else { "" },
+                cols + 1,
+                last,
+                if hidden.1 > 0 { format!(" ▸ {} more (l/$)", hidden.1) } else { String::new() }
+            );
+        }
+        if self.res_filtering || !self.res_filter.is_empty() {
+            title += &format!("/{} ", self.res_filter);
+        }
+        if let Some((c, asc)) = self.sort {
+            title += &format!("· sorted by {} {} ", t.headers[c], if asc { "↑" } else { "↓" });
+        }
+        let title = if self.results.len() > 1 {
+            let mut spans: Vec<Span> = self
+                .results
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let label = tab_label(i, &r.sql);
+                    if i == self.res_tab { label.bold().reversed() } else { label.fg(theme::get().muted) }
+                })
+                .collect();
+            spans.push(format!(" {title}").into());
+            Line::from(spans)
+        } else {
+            Line::from(format!(" Results {title}"))
+        };
+        let block = Block::bordered().title(title).border_style(border(focused));
+        let mut table = TableWidget::new(rows, constraints).header(header).block(block).column_spacing(0);
+        let mut state = TableState::default();
+        if focused && !self.res_rows.is_empty() {
+            table = table.row_highlight_style(Style::new().bg(theme::get().row_bg)).cell_highlight_style(Style::new().reversed().bold());
+            state.select_cell(Some((self.res_sel - self.res_off, 2 + 2 * (self.res_col - cols))));
+        }
+        f.render_stateful_widget(table, area, &mut state);
+    }
+
+    fn draw_popup(&mut self, f: &mut Frame, area: Rect) {
+        let boxed = |title: String| Block::bordered().title(title).border_style(border(true));
+        let matches = match &self.popup {
+            Some(Popup::Picker { input, .. }) => self.picker_matches(&input.lines()[0]),
+            Some(Popup::Finder { input, .. }) => self.finder_matches(&input.lines()[0]),
+            Some(Popup::Columns { input, .. }) => self.column_matches(&input.lines()[0]),
+            _ => vec![],
+        };
+        let found = match &self.popup {
+            Some(Popup::Picker { input, .. }) => self.found_matches(&input.lines()[0]),
+            _ => vec![],
+        };
+        let queries = match &self.popup {
+            Some(Popup::Queries { library, filter, .. }) => self.query_items(*library, filter),
+            _ => vec![],
+        };
+        let Some(p) = &mut self.popup else { return };
+        match p {
+            Popup::Keymaps { .. } => {
+                let needle = match &self.popup {
+                    Some(Popup::Keymaps { input, .. }) => input.lines()[0].clone(),
+                    _ => String::new(),
+                };
+                let rows = self.keymap_rows(&needle);
+                let Some(Popup::Keymaps { input: inp, sel, capture }) = &mut self.popup else { unreachable!() };
+                *sel = (*sel).min(rows.len().saturating_sub(1));
+                let r = centered(area, area.width.saturating_sub(8).min(110), area.height.saturating_sub(4));
+                let [top, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(r);
+                clear(f, r);
+                let title = match capture {
+                    Some((ctx, rhs)) => format!(" Press the new key for {rhs} ({ctx}) — esc cancels "),
+                    None => " Keymaps — type to filter · enter rebind · ctrl+x remove yours · esc close ".into(),
+                };
+                inp.set_block(boxed(title));
+                f.render_widget(&*inp, top);
+                let t = theme::get();
+                let lines: Vec<Line> = rows
+                    .iter()
+                    .map(|row| {
+                        let keys = Span::styled(format!("{:<16}", row.keys), Style::new().fg(t.warn).bold());
+                        let mine = if row.rhs.is_none() { "yours ".fg(t.ok) } else { "      ".into() };
+                        Line::from(vec![format!("{:<9}", row.ctx).fg(t.accent), mine, keys, row.desc.clone().fg(t.muted)])
+                    })
+                    .collect();
+                let mut state = ListState::default().with_selected(Some(*sel));
+                f.render_stateful_widget(
+                    List::new(lines).block(Block::bordered().border_style(border(true))).highlight_style(Style::new().reversed()),
+                    list,
+                    &mut state,
+                );
+            }
+            Popup::MoveTo { table, dests, sel, .. } => {
+                let w = dests.iter().map(|(l, _)| l.chars().count() as u16 + 4).max().unwrap_or(30).max(44);
+                let r = centered(area, w, dests.len() as u16 + 2);
+                clear(f, r);
+                let lines: Vec<Line> = dests.iter().map(|(l, _)| Line::from(format!(" {l} "))).collect();
+                let mut state = ListState::default().with_selected(Some(*sel));
+                let list = List::new(lines).block(boxed(format!(" Move {table} — enter pick · esc cancel "))).highlight_style(Style::new().reversed());
+                f.render_stateful_widget(list, r, &mut state);
+            }
+            Popup::Themes { sel, .. } => {
+                let r = centered(area, 40, theme::THEMES.len() as u16 + 2);
+                clear(f, r);
+                let lines: Vec<Line> = theme::THEMES.iter().map(|t| Line::from(format!(" {} ", t.name))).collect();
+                let mut state = ListState::default().with_selected(Some(*sel));
+                let list = List::new(lines).block(boxed(" Colorscheme — enter keep · esc back ".into())).highlight_style(Style::new().reversed());
+                f.render_stateful_widget(list, r, &mut state);
+            }
+            Popup::Help { section, scroll } => {
+                let r = area.inner(Margin::new(2, 2));
+                let block = boxed(format!(" Help · j/k scroll · h/l or tab section · 1-{} jump · q close ", HELP_SECTIONS.len()));
+                let [nav, page] = Layout::horizontal([Constraint::Length(24), Constraint::Min(0)]).spacing(1).areas(block.inner(r));
+                clear(f, r);
+                f.render_widget(block, r);
+                let titles: Vec<Line> = HELP_SECTIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let line = Line::from(format!(" {} {} ", i + 1, s.title));
+                        if i == *section { line.bold().reversed() } else { line }
+                    })
+                    .collect();
+                f.render_widget(Paragraph::new(titles), nav);
+                let lines = help_lines(&HELP_SECTIONS[*section], page.width as usize);
+                *scroll = (*scroll).min(lines.len().saturating_sub(page.height as usize) as u16);
+                self.help_height = page.height;
+                f.render_widget(Paragraph::new(lines).scroll((*scroll, 0)), page);
+            }
+            Popup::Value { column, value } => {
+                let r = centered(area, area.width * 3 / 4, area.height * 2 / 3);
+                clear(f, r);
+                let title = format!(" {column} — y copy · esc close ");
+                f.render_widget(Paragraph::new(value.as_str()).wrap(Wrap { trim: false }).block(boxed(title)), r);
+            }
+            Popup::Confirm { message, .. } => {
+                let w = area.width.min(80);
+                let h = message.lines().map(|l| wrap(l, w.saturating_sub(2) as usize).len() as u16).sum::<u16>() + 2;
+                let r = centered(area, w, h);
+                clear(f, r);
+                f.render_widget(Paragraph::new(message.as_str()).wrap(Wrap { trim: false }).block(boxed(" Confirm ".into())), r);
+            }
+            Popup::TableForm(form) => {
+                let t = theme::get();
+                let focus = |i: usize, text: &str, w: usize| {
+                    if i == form.at {
+                        Span::styled(format!("{text}▏{}", " ".repeat(w.saturating_sub(text.chars().count() + 1))), Style::new().fg(t.accent).bold())
+                    } else {
+                        Span::raw(format!("{text:<w$}"))
+                    }
+                };
+                let check = |i: usize, on: bool, w: usize| {
+                    let s = format!("{:<w$}", if on { "[x]" } else { "[ ]" });
+                    if i == form.at { Span::styled(s, Style::new().fg(t.accent).bold().reversed()) } else { Span::raw(s) }
+                };
+                let mut lines = vec![];
+                let base = form.base();
+                match &form.adding {
+                    Some((_, table)) => lines.push(Line::from(vec!["Table   ".fg(t.muted), table.clone().bold()])),
+                    None => lines.push(Line::from(vec!["Table   ".fg(t.muted), focus(0, &form.table, 30)])),
+                }
+                lines.push(Line::default());
+                lines.push(Line::from(format!("  {:<20}{:<24}{:<5}{:<10}{:<14}{}", "Column", "Type", "PK", "Not null", "Default", "References")).fg(t.muted));
+                for (r, c) in form.cols.iter().enumerate() {
+                    let mark = if form.pos().is_some_and(|(row, _)| row == r) { "› " } else { "  " };
+                    let at = base + FORM_FIELDS * r;
+                    lines.push(Line::from(vec![
+                        mark.fg(t.accent),
+                        focus(at, &c.name, 20),
+                        focus(at + 1, &c.ty, 24),
+                        check(at + 2, c.pk, 5),
+                        check(at + 3, c.pk || c.not_null, 10),
+                        focus(at + 4, &c.default, 14),
+                        focus(at + 5, &c.references, 20),
+                    ]));
+                }
+                lines.push(Line::default());
+                let sugg = form.suggestions();
+                if !sugg.is_empty() {
+                    let label = if matches!(form.pos(), Some((_, 5))) { "tables " } else { "types " };
+                    let mut spans = vec![label.fg(t.muted)];
+                    for (i, s) in sugg.iter().enumerate() {
+                        let style = if i == form.sel % sugg.len() { Style::new().fg(t.on_badge).bg(t.accent) } else { Style::new().fg(t.fg) };
+                        spans.extend([Span::styled(format!(" {s} "), style), " ".into()]);
+                    }
+                    lines.push(Line::from(spans));
+                }
+                match &form.error {
+                    Some(e) => lines.push(Line::from(e.clone()).fg(t.error)),
+                    None => lines.push(
+                        Line::from("tab next field/accept type · space toggles [ ] · ↑↓ pick type or row · ctrl+d remove row · enter create · esc cancel")
+                            .fg(t.muted),
+                    ),
+                }
+                let title = match &form.adding {
+                    Some((_, table)) => format!(" Add columns to {table} "),
+                    None => " New table ".into(),
+                };
+                let w = area.width.saturating_sub(4).min(110);
+                let h = lines.iter().map(|l| wrap(&l.to_string(), w.saturating_sub(2) as usize).len().max(1) as u16).sum::<u16>() + 2;
+                let r = centered(area, w, h);
+                clear(f, r);
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(boxed(title)), r);
+            }
+            Popup::ObjectPrompt { title, input: inp, .. } => {
+                let r = centered(area, 80, 3);
+                inp.set_block(boxed(format!(" {title} ")));
+                clear(f, r);
+                f.render_widget(&*inp, r);
+            }
+            Popup::Command(_) | Popup::Search(_) => {
+                let title = if matches!(p, Popup::Search(_)) { " / search " } else { " : " };
+                let Some(Popup::Command(inp) | Popup::Search(inp)) = &mut self.popup else { unreachable!() };
+                let r = Rect { y: area.bottom().saturating_sub(3), height: 3, ..area };
+                inp.set_block(boxed(title.into()));
+                clear(f, r);
+                f.render_widget(&*inp, r);
+            }
+            Popup::SaveAs(inp) => {
+                let r = centered(area, 60, 3);
+                inp.set_block(boxed(" Save query as ".into()));
+                clear(f, r);
+                f.render_widget(&*inp, r);
+            }
+            Popup::Export { .. } | Popup::ImportName(_) | Popup::ImportPath(_) => {
+                let title = match p {
+                    Popup::Export { fmt_key, .. } => {
+                        format!(" Export {} to: ", db::FORMATS.iter().find(|f| f.key == *fmt_key).map_or("Markdown", |f| f.label))
+                    }
+                    Popup::ImportName(_) => {
+                        let path = self.import_queue.front().map_or("", String::as_str);
+                        let file = std::path::Path::new(path).file_name().map_or(path.into(), |n| n.to_string_lossy().into_owned());
+                        let (n, total) = (self.import_plan.len() + 1, self.import_plan.len() + self.import_queue.len());
+                        format!(" Import {file} as table ({n}/{total}): ")
+                    }
+                    _ => " Import file: path to a csv/tsv/json/ndjson/parquet/xlsx file ".into(),
+                };
+                let Some(Popup::Export { input: inp, .. } | Popup::ImportName(inp) | Popup::ImportPath(inp)) = &mut self.popup else { unreachable!() };
+                let r = centered(area, 80, 3);
+                inp.set_block(boxed(title));
+                clear(f, r);
+                f.render_widget(&*inp, r);
+            }
+            Popup::Prompt { input: inp, name, editing } => {
+                let r = centered(area, 80, 3);
+                let verb = if editing.is_some() { "Edit" } else { "New" };
+                let title = match name {
+                    None => format!(" {verb} connection: name "),
+                    Some(n) => format!(" {n}: URL or file path (e.g. data.duckdb, postgres://user:pass@host/db) "),
+                };
+                inp.set_block(boxed(title));
+                clear(f, r);
+                f.render_widget(&*inp, r);
+            }
+            Popup::Queries { library, sel, filter, filtering } => {
+                *sel = (*sel).min(queries.len().saturating_sub(1));
+                let r = centered(area, 100, area.height * 4 / 5);
+                clear(f, r);
+                let what = if *library { "Saved queries" } else { "History" };
+                let keys =
+                    if *library { "enter load · / filter · d delete · esc close" } else { "enter load · / filter · * star · d delete · esc close" };
+                let title = if *filtering || !filter.is_empty() { format!(" {what} /{filter} ") } else { format!(" {what} — {keys} ") };
+                let lines: Vec<Line> =
+                    queries.iter().map(|q| Line::from(vec![format!("{}  ", q.label).fg(theme::get().warn), q.sql.replace('\n', " ").into()])).collect();
+                let mut state = ListState::default().with_selected(Some(*sel));
+                let list = List::new(lines).block(boxed(title)).highlight_style(Style::new().reversed());
+                f.render_stateful_widget(list, r, &mut state);
+            }
+            Popup::Picker { .. } | Popup::Finder { .. } | Popup::Columns { .. } => {
+                let finder = matches!(p, Popup::Finder { .. });
+                let columns = matches!(p, Popup::Columns { .. });
+                let Some(Popup::Picker { input: inp, sel } | Popup::Finder { input: inp, sel } | Popup::Columns { input: inp, sel }) = &mut self.popup else {
+                    unreachable!()
+                };
+                let connect_to = (!finder && !columns).then(|| inp.lines()[0].trim().to_string()).filter(|t| !t.is_empty());
+                *sel = (*sel).min((matches.len() + found.len() + connect_to.is_some() as usize).saturating_sub(1));
+                let r = centered(area, 70, 20);
+                let [top, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(r);
+                clear(f, r);
+                let title = match (finder, columns) {
+                    (true, _) => " Find object — type to fuzzy match ",
+                    (_, true) => " Jump to column — type to fuzzy match ",
+                    _ => " Connect — type to filter ",
+                };
+                inp.set_block(boxed(title.into()));
+                f.render_widget(&*inp, top);
+                let mut lines: Vec<Line> = matches
+                    .iter()
+                    .map(|&i| {
+                        if columns {
+                            Line::from(self.results[self.res_tab].table.headers[i].clone())
+                        } else if finder {
+                            let o = &self.objects[i];
+                            Line::from(vec![
+                                format!("{:<11}", o.kind.folder()).fg(theme::get().warn),
+                                format!("{}.", o.schema).fg(theme::get().muted),
+                                o.name.clone().bold(),
+                            ])
+                        } else {
+                            Line::from(vec![self.conns[i].name.clone().bold(), "  ".into(), conn_name(&self.conns[i].url).fg(theme::get().muted)])
+                        }
+                    })
+                    .collect();
+                lines.extend(found.iter().map(|&i| {
+                    let f = &self.found[i];
+                    Line::from(vec![
+                        format!("{:<7}", f.source).fg(theme::get().accent),
+                        f.label.clone().bold(),
+                        "  ".into(),
+                        conn_name(&f.url).fg(theme::get().muted),
+                    ])
+                }));
+                lines.extend(connect_to.map(|t| Line::from(format!("Connect to: {t}")).fg(theme::get().ok)));
+                let mut state = ListState::default().with_selected(Some(*sel));
+                f.render_stateful_widget(
+                    List::new(lines).block(Block::bordered().border_style(border(true))).highlight_style(Style::new().reversed()),
+                    list,
+                    &mut state,
+                );
+            }
+        }
+    }
+}
+
+/// A help page as screen lines `width` wide: the title, then paragraphs wrapped and keys in a column.
+fn help_lines(section: &HelpSection, width: usize) -> Vec<Line<'static>> {
+    let mut out = vec![Line::from(section.title).bold().underlined(), Line::default()];
+    for line in section.lines {
+        match line {
+            HelpLine::Text(text) => out.extend(wrap(text, width).into_iter().map(Line::from)),
+            HelpLine::Key(keys, desc) => {
+                let style = Style::new().fg(theme::get().warn).bold();
+                let mut desc = wrap(desc, width.saturating_sub(HELP_KEY_W)).into_iter();
+                // Keys too long for the column get lines of their own.
+                if keys.chars().count() >= HELP_KEY_W {
+                    out.extend(wrap(keys, width).into_iter().map(|k| Line::styled(k, style)));
+                } else {
+                    out.push(Line::from(vec![Span::styled(format!("{keys:<HELP_KEY_W$}"), style), desc.next().unwrap_or_default().into()]));
+                }
+                out.extend(desc.map(|d| Line::from(vec![" ".repeat(HELP_KEY_W).into(), d.into()])));
+            }
+            HelpLine::Blank => out.push(Line::default()),
+        }
+    }
+    out
+}
+
+/// `INSERT INTO table (cols) VALUES ('', ...);` and the char offset of the first value's inside.
+fn insert_sql(q: char, table: &str, cols: &[String]) -> (String, usize) {
+    let names = cols.iter().map(|h| db::quote_ident(q, h)).collect::<Vec<_>>().join(", ");
+    let head = format!("INSERT INTO {table} ({names}) VALUES (");
+    let vals = vec!["''"; cols.len()].join(", ");
+    (format!("{head}{vals});"), head.chars().count() + 1)
+}
+
+/// Greedy word wrap to `width` chars; words longer than a line are split.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let (mut out, mut line) = (vec![], String::new());
+    for word in text.split_whitespace() {
+        let len = line.chars().count();
+        if len > 0 && len + 1 + word.chars().count() > width {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+        while line.chars().count() > width {
+            out.push(line.chars().take(width).collect());
+            line = line.chars().skip(width).collect();
+        }
+    }
+    if !line.is_empty() || out.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+fn draw_menu(f: &mut Frame, area: Rect, (title, items): Menu) {
+    // Each row is " {key:>5} → {label}" plus the two borders.
+    let w = items.iter().map(|(k, l)| k.chars().count().max(5) + 4 + l.chars().count()).max().unwrap_or(20).max(24) as u16 + 2;
+    let h = items.len() as u16 + 2;
+    let r = Rect { x: area.right().saturating_sub(w + 1), y: area.bottom().saturating_sub(h), width: w.min(area.width), height: h.min(area.height) };
+    let lines: Vec<Line> = items
+        .iter()
+        .map(|(k, label)| {
+            let label = if label.starts_with('+') { label.to_string().fg(theme::get().special) } else { label.to_string().into() };
+            Line::from(vec![format!(" {k:>5} ").fg(theme::get().warn).bold(), "→ ".fg(theme::get().muted), label])
+        })
+        .collect();
+    clear(f, r);
+    f.render_widget(Paragraph::new(lines).block(Block::bordered().title(format!(" {title} ")).border_style(border(true))), r);
+}
+
+/// A file path as a terminal pastes a dropped file: maybe quoted, with escaped spaces, or under `~/`.
+fn dropped_path(text: &str) -> String {
+    let t = text.trim();
+    let t = ['"', '\''].iter().find_map(|&q| t.strip_prefix(q)?.strip_suffix(q)).unwrap_or(t);
+    let t = t.replace("\\ ", " ");
+    match (t.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => t,
+    }
+}
+
+/// Every path in dropped text: split on whitespace that isn't escaped or quoted, each piece as `dropped_path` reads it.
+fn dropped_paths(text: &str) -> Vec<String> {
+    let (mut pieces, mut piece, mut quote) = (vec![], String::new(), None);
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            ('\\', None) => piece.extend([Some(c), chars.next()].into_iter().flatten()),
+            ('"' | '\'', None) => {
+                quote = Some(c);
+                piece.push(c);
+            }
+            (c, Some(q)) if c == q => {
+                quote = None;
+                piece.push(c);
+            }
+            (c, None) if c.is_whitespace() => pieces.push(std::mem::take(&mut piece)),
+            _ => piece.push(c),
+        }
+    }
+    pieces.push(piece);
+    pieces.iter().map(|p| dropped_path(p)).filter(|p| !p.is_empty()).collect()
+}
+
+/// The text of a burst of plain key presses read at once, which only a terminal typing a dropped path produces.
+fn burst_text(events: &[Event]) -> Option<String> {
+    let mut text = String::new();
+    for e in events {
+        let Event::Key(key) = e else { return None };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+            return None;
+        }
+        text.push(match key.code {
+            KeyCode::Char(c) => c,
+            KeyCode::Enter => '\n',
+            KeyCode::Tab => '\t',
+            _ => return None,
+        });
+    }
+    (text.chars().count() >= 8).then_some(text)
+}
+
+/// A table name from a file's stem: lowercase letters, digits and `_`, not starting with a digit.
+fn table_name(path: &str) -> String {
+    let file = std::path::Path::new(path).file_name().map_or(String::new(), |f| f.to_string_lossy().to_lowercase());
+    let file = file.strip_suffix(".gz").unwrap_or(&file);
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let name: String = stem.chars().map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' { c } else { '_' }).collect();
+    if name.starts_with(|c: char| c.is_ascii_digit()) { format!("t_{name}") } else { name }
+}
+
+fn format_sql(sql: &str) -> String {
+    let opts = sqlformat::FormatOptions { uppercase: Some(true), lines_between_queries: 2, ..Default::default() };
+    sqlformat::format(sql, &sqlformat::QueryParams::None, &opts)
+}
+
+/// Rewrites the editor's lines through `f`, keeping the undo history and the cursor.
+fn rewrite_lines(e: &mut TextArea<'static>, f: impl FnOnce(&mut Vec<String>)) {
+    let (row, col) = e.cursor();
+    let mut lines = e.lines().to_vec();
+    f(&mut lines);
+    if lines == e.lines() {
+        return;
+    }
+    e.select_all();
+    e.insert_str(lines.join("\n"));
+    e.move_cursor(CursorMove::Jump(row as u16, col as u16));
+}
+
+fn toggle_comment(lines: &mut [String]) {
+    let filled = |l: &&mut String| !l.trim().is_empty();
+    let commented = lines.iter_mut().filter(filled).all(|l| l.trim_start().starts_with("--"));
+    for l in lines.iter_mut().filter(filled) {
+        let indent = l.len() - l.trim_start().len();
+        let (head, rest) = l.split_at(indent);
+        *l = if commented { format!("{head}{}", rest.strip_prefix("-- ").or(rest.strip_prefix("--")).unwrap()) } else { format!("{head}-- {rest}") };
+    }
+}
+
+fn indent(lines: &mut [String], right: bool) {
+    for l in lines {
+        if right {
+            l.insert_str(0, "  ");
+        } else {
+            let n = l.len() - l.trim_start_matches(' ').len();
+            l.drain(..n.min(2));
+        }
+    }
+}
+
+fn toggle_case(c: char) -> char {
+    if c.is_uppercase() { c.to_lowercase().next().unwrap() } else { c.to_uppercase().next().unwrap() }
+}
+
+fn flip_find(kind: char) -> char {
+    match kind {
+        'f' => 'F',
+        'F' => 'f',
+        't' => 'T',
+        _ => 't',
+    }
+}
+
+/// Column of the f/F/t/T target on `line` from `col`.
+fn find_char(line: &[char], col: usize, c: char, kind: char) -> Option<usize> {
+    match kind {
+        'f' => (col + 1..line.len()).find(|&i| line[i] == c),
+        't' => (col + 1..line.len()).find(|&i| line[i] == c).map(|i| i - 1),
+        'F' => (0..col).rev().find(|&i| line[i] == c),
+        _ => (0..col).rev().find(|&i| line[i] == c).map(|i| i + 1),
+    }
+}
+
+/// Char range [start, end) of a vim text object (w W " ' ` ( [ { and their closers) around `col` on one line.
+// shortcut: text objects never span lines; multi-line ( ) blocks need a buffer-wide scan.
+fn text_object(line: &[char], col: usize, obj: char, around: bool) -> Option<(usize, usize)> {
+    if line.is_empty() {
+        return None;
+    }
+    let col = col.min(line.len() - 1);
+    let pair = |open: char, close: char| {
+        let mut depth = 0;
+        let s = (0..=col).rev().find(|&i| {
+            if line[i] == close && i != col {
+                depth += 1;
+            } else if line[i] == open {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            false
+        })?;
+        let mut depth = 0;
+        let e = (s + 1..line.len()).find(|&i| {
+            if line[i] == open {
+                depth += 1;
+            } else if line[i] == close {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            false
+        })?;
+        Some(if around { (s, e + 1) } else { (s + 1, e) })
+    };
+    match obj {
+        'w' | 'W' => {
+            let class = |c: char| match c {
+                _ if c.is_whitespace() => 0,
+                _ if obj == 'W' || c.is_alphanumeric() || c == '_' => 1,
+                _ => 2,
+            };
+            let k = class(line[col]);
+            let mut s = col;
+            while s > 0 && class(line[s - 1]) == k {
+                s -= 1;
+            }
+            let mut e = col + 1;
+            while e < line.len() && class(line[e]) == k {
+                e += 1;
+            }
+            if around {
+                while e < line.len() && line[e].is_whitespace() {
+                    e += 1;
+                }
+            }
+            Some((s, e))
+        }
+        '"' | '\'' | '`' => {
+            let s = (0..=col).rev().find(|&i| line[i] == obj)?;
+            let e = (s + 1..line.len()).find(|&i| line[i] == obj)?;
+            Some(if around { (s, e + 1) } else { (s + 1, e) })
+        }
+        '(' | ')' | 'b' => pair('(', ')'),
+        '[' | ']' => pair('[', ']'),
+        '{' | '}' | 'B' => pair('{', '}'),
+        _ => None,
+    }
+}
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let (w, h) = (w.min(area.width), h.min(area.height));
+    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
+}
+
+fn select_line(e: &mut TextArea) {
+    e.move_cursor(CursorMove::Head);
+    e.start_selection();
+    let row = e.cursor().0;
+    e.move_cursor(CursorMove::Down);
+    if e.cursor().0 == row {
+        e.move_cursor(CursorMove::End);
+    } else {
+        e.move_cursor(CursorMove::Head);
+    }
+}
+
+fn first_non_blank(e: &mut TextArea) {
+    e.move_cursor(CursorMove::Head);
+    let (row, _) = e.cursor();
+    let n = e.lines()[row].chars().take_while(|c| c.is_whitespace()).count();
+    (0..n).for_each(|_| e.move_cursor(CursorMove::Forward));
+}
+
+/// Result cell colour by value kind; negative numbers read as red like a ledger.
+fn kind_style(kind: ValueKind, value: &str) -> Style {
+    use ValueKind::*;
+    let t = theme::get();
+    let fg = match kind {
+        Integer | Float | Decimal if value.starts_with('-') => t.negative,
+        Integer => t.int,
+        Float => t.float,
+        Decimal => t.decimal,
+        Bool if matches!(value, "false" | "f") => t.negative,
+        Bool => t.decimal,
+        Date | Time | Timestamp => t.time,
+        Interval => t.interval,
+        Uuid => t.uuid,
+        Json | Nested => t.json,
+        Binary => t.muted,
+        Text | Other => return Style::new(),
+    };
+    Style::new().fg(fg)
+}
+
+/// The theme's background and text color.
+fn base_style() -> Style {
+    let t = theme::get();
+    Style::new().bg(t.bg).fg(t.fg)
+}
+
+/// Blanks a popup's area in the theme's colors.
+fn clear(f: &mut Frame, r: Rect) {
+    f.render_widget(Clear, r);
+    f.render_widget(Block::new().style(base_style()), r);
+}
+
+fn border(focused: bool) -> Style {
+    if focused { Style::new().fg(theme::get().accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(theme::get().muted) }
+}
+
+/// ` 2 select * from t… `: a result tab's number and its statement on one line.
+fn tab_label(i: usize, sql: &str) -> String {
+    let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sql = if sql.chars().count() > 24 { sql.chars().take(23).collect::<String>() + "…" } else { sql };
+    format!(" {} {sql} ", i + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_connections_without_secrets() {
+        assert_eq!(conn_name("postgres://me:pw@h:5432/db"), "me@h:5432/db");
+        assert_eq!(conn_name("localhost:5432/postgres"), "localhost:5432/postgres");
+        assert_eq!(conn_name("sqlserver://h:1433;user=sa;password=x;databaseName=m"), "h:1433;user=sa;databaseName=m");
+        assert_eq!(conn_name("libsql://db.turso.io?authToken=abc&tls=1"), "db.turso.io?tls=1");
+        assert_eq!(conn_name("data.duckdb"), "data.duckdb");
+    }
+
+    #[test]
+    fn labels_result_tabs() {
+        assert_eq!(tab_label(0, "select 1"), " 1 select 1 ");
+        assert_eq!(tab_label(2, "select *\n  from a_long_table_name"), " 3 select * from a_long_ta… ");
+    }
+
+    fn chars(s: &str) -> Vec<char> {
+        s.chars().collect()
+    }
+
+    #[test]
+    fn formats_sql() {
+        let out = format_sql("select a, b from 'hf://x/y.parquet' where a=1");
+        assert!(out.starts_with("SELECT"), "{out}");
+        assert!(out.contains("'hf://x/y.parquet'"), "{out}");
+        assert!(out.lines().count() > 1, "{out}");
+    }
+
+    #[test]
+    fn detects_ddl() {
+        assert!(is_ddl("CREATE OR REPLACE TABLE t AS SELECT 1"));
+        assert!(!is_ddl("select created_at from t"));
+    }
+
+    #[test]
+    fn text_objects() {
+        let l = chars("select count(a, (b)) from \"my tbl\"");
+        let s = |r: Option<(usize, usize)>| r.map(|(a, b)| l[a..b].iter().collect::<String>());
+        assert_eq!(s(text_object(&l, 2, 'w', false)), Some("select".into()));
+        assert_eq!(s(text_object(&l, 2, 'w', true)), Some("select ".into()));
+        assert_eq!(s(text_object(&l, 13, '(', false)), Some("a, (b)".into()));
+        assert_eq!(s(text_object(&l, 17, '(', true)), Some("(b)".into()));
+        assert_eq!(s(text_object(&l, 30, '"', false)), Some("my tbl".into()));
+        assert_eq!(text_object(&l, 2, '(', false), None);
+    }
+
+    #[test]
+    fn finds_chars() {
+        let l = chars("a,b,c");
+        assert_eq!(find_char(&l, 0, ',', 'f'), Some(1));
+        assert_eq!(find_char(&l, 0, ',', 't'), Some(0));
+        assert_eq!(find_char(&l, 4, ',', 'F'), Some(3));
+        assert_eq!(find_char(&l, 4, ',', 'T'), Some(4));
+        assert_eq!(find_char(&l, 0, 'z', 'f'), None);
+    }
+
+    #[test]
+    fn comments_and_indents() {
+        let mut l = vec!["select 1".to_string(), "".into(), "  from t".into()];
+        toggle_comment(&mut l);
+        assert_eq!(l, ["-- select 1", "", "  -- from t"]);
+        toggle_comment(&mut l);
+        assert_eq!(l, ["select 1", "", "  from t"]);
+        indent(&mut l, true);
+        assert_eq!(l[0], "  select 1");
+        indent(&mut l, false);
+        indent(&mut l, false);
+        assert_eq!(l, ["select 1", "", "from t"]);
+    }
+
+    #[test]
+    fn dropped_path_forms() {
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(dropped_path("  /tmp/a b.csv\n"), "/tmp/a b.csv");
+        assert_eq!(dropped_path("'/tmp/a b.csv'"), "/tmp/a b.csv");
+        assert_eq!(dropped_path("\"/tmp/a b.csv\""), "/tmp/a b.csv");
+        assert_eq!(dropped_path("/tmp/my\\ data\\ file.csv"), "/tmp/my data file.csv");
+        assert_eq!(dropped_path("~/Downloads/x.csv"), format!("{home}/Downloads/x.csv"));
+        assert_eq!(dropped_path("'"), "'");
+    }
+
+    #[test]
+    fn dropped_path_lists() {
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(dropped_paths("/d/a_2_01.csv /d/a_1_01.csv "), ["/d/a_2_01.csv", "/d/a_1_01.csv"]);
+        assert_eq!(dropped_paths("/d/my\\ data.csv /d/b.csv"), ["/d/my data.csv", "/d/b.csv"]);
+        assert_eq!(dropped_paths("'/d/a b.csv' \"/d/c d.csv\""), ["/d/a b.csv", "/d/c d.csv"]);
+        assert_eq!(dropped_paths("~/x.csv"), [format!("{home}/x.csv")]);
+        assert!(dropped_paths("  \n").is_empty());
+    }
+
+    #[test]
+    fn key_bursts() {
+        let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        let typed = |s: &str| s.chars().map(|c| key(KeyCode::Char(c), KeyModifiers::NONE)).collect::<Vec<_>>();
+        assert_eq!(burst_text(&typed("/d/a.csv")).as_deref(), Some("/d/a.csv"));
+        assert_eq!(burst_text(&typed("/d/a.cs")), None);
+        let mut ctrl = typed("/d/a.csv");
+        ctrl.push(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(burst_text(&ctrl), None);
+        let mut released = typed("/d/a.cs");
+        released.push(Event::Key(KeyEvent::new_with_kind(KeyCode::Char('x'), KeyModifiers::NONE, KeyEventKind::Release)));
+        assert_eq!(burst_text(&released), None);
+        let mut shifted = typed("/d/a.cs");
+        shifted.push(key(KeyCode::Char('V'), KeyModifiers::SHIFT));
+        shifted.push(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(burst_text(&shifted).as_deref(), Some("/d/a.csV\n"));
+    }
+
+    #[test]
+    fn table_names() {
+        assert_eq!(table_name("/tmp/Sales Report-2024.csv"), "sales_report_2024");
+        assert_eq!(table_name("2024 sales.xlsx"), "t_2024_sales");
+        assert_eq!(table_name("logs.ndjson.gz"), "logs");
+        assert_eq!(table_name("Café.parquet"), "caf_");
+    }
+
+    #[test]
+    fn themes_paint_screen_and_popups() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new(vec![]);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let dawn = theme::find("rose-pine-dawn").unwrap();
+        app.popup = Some(Popup::Themes { sel: theme::index(), before: theme::index() });
+        // j moves down and previews; esc goes back.
+        for _ in 0..dawn {
+            app.on_key(KeyEvent::from(KeyCode::Char('j')));
+        }
+        assert_eq!(theme::get().name, "rose-pine-dawn");
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        // Every cell is on the theme: its background, or a role that paints one (badges, key chips, the results header).
+        let t = theme::get();
+        let painted = [t.bg, t.key_bg, t.accent, t.header_bg];
+        assert!(buf.content().iter().all(|c| painted.contains(&c.bg) || c.modifier.contains(Modifier::REVERSED)));
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("rose-pine-dawn") && text.contains("Colorscheme"));
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(theme::get().name, "terminal");
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for k in crate::keymap::parse(keys).unwrap() {
+            app.on_key(k);
+        }
+    }
+
+    #[test]
+    fn live_templates_and_postfix_like_datagrip() {
+        let mut app = App::new(vec![("m".into(), ":memory:".into())]);
+        app.connect(0);
+        app.db.as_mut().unwrap().query("CREATE TABLE orders (id INTEGER PRIMARY KEY, first_name VARCHAR, total DECIMAL(10,2))").unwrap();
+        app.reload_objects();
+        app.focus(Pane::Query);
+        let typed = |app: &mut App, keys: &str| {
+            app.set_query("");
+            press(app, "i");
+            press(app, keys);
+            (app.editor.lines().join("\n"), app.editor.cursor())
+        };
+        // sel + Tab: the cursor sits at the table, with the tables listed; Tab picks one and goes to $END$.
+        app.set_query("");
+        press(&mut app, "isel<Tab>");
+        assert_eq!(app.editor.lines(), ["select * from ;"]);
+        assert_eq!(app.completion.as_ref().map(|c| c.items.clone()), Some(vec!["orders".to_string()]));
+        press(&mut app, "<Tab>");
+        assert_eq!((app.editor.lines().join(""), app.editor.cursor()), ("select * from orders;".to_string(), (0, 20)));
+        assert!(app.snippet.is_none());
+        // selw: the alias default is selected; what's typed over it goes to both places.
+        assert_eq!(typed(&mut app, "selw<Tab><Tab>o<Tab>"), ("select * from orders o where o.;".to_string(), (0, 31)));
+        // Shift+Tab goes back; Tab at the end without changes keeps the defaults.
+        assert_eq!(typed(&mut app, "lim<Tab><Tab><S-Tab><Tab><Tab>").0, "select * from orders limit 100;");
+        assert_eq!(typed(&mut app, "lim<Tab><Tab>5<Tab>").0, "select * from orders limit 5;");
+        // ins fills the column list of the chosen table.
+        assert_eq!(typed(&mut app, "ins<Tab><Tab><Tab>1<Tab>").0, "insert into orders (id, first_name, total) values (1);");
+        // Multi-line template.
+        assert_eq!(typed(&mut app, "tab<Tab>t<Tab><Tab><Tab><Tab>").0, "create table t (\n  col int not null\n);");
+        // Postfix: table.from / cfrom / afrom.
+        assert_eq!(typed(&mut app, "orders.from<Tab>"), ("select  from orders".to_string(), (0, 7)));
+        assert_eq!(typed(&mut app, "select orders.cfrom<Tab>").0, "select id, first_name, total from orders");
+        assert_eq!(typed(&mut app, "orders.afrom<Tab>").0, "select id as i, first_name as fn, total as t from orders");
+        // Templates show in the completion menu, an exact abbreviation first.
+        app.set_query("");
+        press(&mut app, "ise");
+        let menu = app.completion.as_ref().unwrap();
+        assert!(menu.items[0].starts_with("sel  ") && menu.kinds[0] == CItem::Template(0), "{:?}", menu.items);
+    }
+
+    #[test]
+    fn table_form_completes_types_and_writes_sql() {
+        let db = db::open(":memory:").unwrap();
+        let keys = |form: &mut TableForm, s: &str| {
+            for c in s.chars() {
+                let code = if c == '\t' { KeyCode::Tab } else { KeyCode::Char(c) };
+                form.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+        };
+        let mut form = TableForm::new(None, db.column_types(), vec!["customers".into()]);
+        // Fields per row: name, type, PK, not null, default, references.
+        keys(&mut form, "items\tid\tbig");
+        assert_eq!(form.suggestions(), ["BIGINT"]);
+        keys(&mut form, "\t \t\t\t\tcust_id\tint\t\t \t0\tcus");
+        assert_eq!(form.suggestions(), ["customers"]);
+        keys(&mut form, "\t");
+        assert_eq!(form.cols.len(), 3, "tab past the last field adds a row");
+        assert_eq!(
+            form.sql(&*db).unwrap(),
+            "CREATE TABLE \"items\" (\n  \"id\" BIGINT NOT NULL,\n  \"cust_id\" INTEGER NOT NULL DEFAULT 0,\n  PRIMARY KEY (\"id\"),\n  FOREIGN KEY (\"cust_id\") REFERENCES customers\n)"
+        );
+        form.cols[2].name = "x".into();
+        assert_eq!(form.sql(&*db).unwrap_err(), "column x needs a type");
+        let mut pk = TableForm::new(None, &["int", "int identity(1,1) primary key"], vec![]);
+        keys(&mut pk, "\tid\tint");
+        assert_eq!(pk.suggestions()[0], "int", "an exact match stays first");
+        let mut add = TableForm::new(Some(("main".into(), "items".into())), db.column_types(), vec![]);
+        keys(&mut add, "price\tDEC\t");
+        assert_eq!(add.sql(&*db).unwrap(), "ALTER TABLE \"main\".\"items\" ADD COLUMN \"price\" DECIMAL(18,3)");
+    }
+
+    /// The table form, p and F against real servers: `SQLTERM_KEYS_URLS="url url..." cargo test keys_on_every -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn keys_on_every_database() {
+        let keys = |form: &mut TableForm, s: &str| {
+            for c in s.chars() {
+                form.on_key(KeyEvent::from(if c == '\t' { KeyCode::Tab } else { KeyCode::Char(c) }));
+            }
+        };
+        let failed = std::cell::Cell::new(false);
+        for url in std::env::var("SQLTERM_KEYS_URLS").unwrap().split_whitespace() {
+            println!("\n== {url}");
+            let mut db = match db::open(url) {
+                Ok(db) => db,
+                Err(e) => {
+                    println!("   open failed: {e:#}");
+                    failed.set(true);
+                    continue;
+                }
+            };
+            let q = db.quote();
+            let run = |db: &mut Box<dyn Db>, label: &str, sql: &str, want_ok: bool| {
+                let (_, e) = db::run_script(&mut **db, sql);
+                let ok = e.is_none() == want_ok;
+                if !ok {
+                    failed.set(true);
+                }
+                let why = e.map(|e| format!(": {}", db::error_text(&e).lines().next().unwrap_or(""))).unwrap_or_default();
+                println!("   {} {label}{why}", if ok { "ok  " } else { "FAIL" });
+            };
+            for t in ["rk_plain", "rk_child", "rk_parent"] {
+                _ = db::run_script(&mut *db, &format!("DROP TABLE {}", db::quote_ident(q, t)));
+            }
+            let mut parent = TableForm::new(None, db.column_types(), vec![]);
+            keys(&mut parent, "rk_parent\tid\tint\t \t\t\t\tname\tvarchar(50)\t\t \t'anon'");
+            match parent.sql(&*db) {
+                Ok(sql) => run(&mut db, "form: parent with PK, not null, default", &sql, true),
+                Err(e) => println!("   n/a  form parent: {e}"),
+            }
+            let mut child = TableForm::new(None, db.column_types(), vec!["rk_parent".into()]);
+            keys(&mut child, "rk_child\tid\tint\t \t\t\t\tparent_id\tint\t\t \t\trk_parent(id)");
+            match child.sql(&*db) {
+                Ok(sql) => run(&mut db, "form: child with FK", &sql, true),
+                Err(e) => println!("   n/a  form child: {e}"),
+            }
+            run(&mut db, "plain table", "CREATE TABLE rk_plain (a int, b int)", true);
+            let schema = db.objects().unwrap_or_default().into_iter().find(|o| o.name == "rk_plain").map(|o| o.schema).unwrap_or_default();
+            let ty = db.columns(&schema, "rk_plain").ok().and_then(|c| c.into_iter().next()).map(|c| c.1).unwrap_or("int".into());
+            match db.primary_key_sql(&schema, "rk_plain", &[("a".into(), ty)]) {
+                Ok(sql) => run(&mut db, "p: primary key on existing column", &sql, true),
+                Err(e) => println!("   n/a  p: {e}"),
+            }
+            let fk = match db.foreign_key_sql(&schema, "rk_plain", "b", "rk_parent(id)") {
+                Ok(sql) => {
+                    run(&mut db, "F: foreign key on existing column", &sql, true);
+                    true
+                }
+                Err(e) => {
+                    println!("   n/a  F: {e}");
+                    false
+                }
+            };
+            for t in ["rk_parent", "rk_child", "rk_plain"] {
+                println!("   pk   {t}: {:?}", db.primary_key(&schema, t).map_err(|e| e.to_string()));
+            }
+            run(&mut db, "insert parent 1", "INSERT INTO rk_parent (id) VALUES (1)", true);
+            let name = db.query("SELECT name FROM rk_parent WHERE id = 1").ok().and_then(|t| t.rows.first().map(|r| r[0].clone()));
+            let ok = name.as_deref() == Some("anon");
+            if !ok {
+                failed.set(true);
+            }
+            println!("   {} default fills name: {name:?}", if ok { "ok  " } else { "FAIL" });
+            run(&mut db, "duplicate PK rejected", "INSERT INTO rk_parent (id) VALUES (1)", false);
+            run(&mut db, "NULL in not-null rejected", "INSERT INTO rk_parent (id, name) VALUES (2, NULL)", false);
+            run(&mut db, "child to missing parent rejected", "INSERT INTO rk_child (id, parent_id) VALUES (1, 999)", false);
+            run(&mut db, "child to parent 1 accepted", "INSERT INTO rk_child (id, parent_id) VALUES (1, 1)", true);
+            if fk {
+                run(&mut db, "plain.b to missing parent rejected", "INSERT INTO rk_plain (a, b) VALUES (1, 999)", false);
+            }
+            for t in ["rk_plain", "rk_child", "rk_parent"] {
+                _ = db::run_script(&mut *db, &format!("DROP TABLE {}", db::quote_ident(q, t)));
+            }
+        }
+        assert!(!failed.get(), "see FAIL lines above");
+    }
+
+    #[test]
+    fn table_form_takes_pasted_text() {
+        let mut app = App::new(vec![]);
+        app.popup = Some(Popup::TableForm(Box::new(TableForm::new(None, &["int"], vec![]))));
+        app.on_paste("items\tid\tnvarchar(100)".into());
+        let Some(Popup::TableForm(form)) = &app.popup else { panic!("form closed") };
+        assert_eq!((form.table.as_str(), form.cols[0].name.as_str(), form.cols[0].ty.as_str()), ("items", "id", "nvarchar(100)"));
+    }
+
+    #[test]
+    fn database_keys_create_and_drop() {
+        let mut app = App::new(vec![("s".into(), "sqlserver://h".into())]);
+        (app.active, app.expanded, app.databases_open) = (Some(0), true, true);
+        app.databases = (vec!["master".into(), "test".into()], "test".into());
+        app.focus(Pane::Explorer);
+        app.select_item(Item::Database(1));
+        press(&mut app, "d");
+        let Some(Popup::Confirm { action: ConfirmAction::RunSql(sql), .. }) = &app.popup else { panic!("no confirm") };
+        assert_eq!(sql, "USE master;\nDROP DATABASE \"test\"");
+        app.popup = None;
+        app.select_item(Item::Databases);
+        press(&mut app, "a");
+        assert!(matches!(app.popup, Some(Popup::ObjectPrompt { op: PendingOp::CreateDatabase, .. })));
+    }
+
+    #[test]
+    fn vim_off_always_types() {
+        let mut app = App::new(vec![]);
+        app.settings.vim = false;
+        app.focus(Pane::Query);
+        press(&mut app, "ijj<Esc>dd");
+        assert_eq!(app.editor.lines(), ["ijjdd"]);
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn mappings_stand_for_builtin_keys() {
+        let file =
+            serde_json::from_str(r#"{"normal": {"H": "0", "Q": "ihi<Esc>"}, "global": {"<C-p>": "<leader>dc"}, "explorer": {"<C-p>": "<leader>?"}}"#).unwrap();
+        let mut app = App::new(vec![]);
+        app.keymap = crate::keymap::Keymap::from_file(file).0;
+        app.focus(Pane::Query);
+        // Q expands to keys that are themselves not remapped (noremap): ihi<Esc> types "hi".
+        press(&mut app, "Q");
+        assert_eq!((app.editor.lines()[0].as_str(), app.mode), ("hi", Mode::Normal));
+        press(&mut app, "<C-p>");
+        assert!(matches!(app.popup, Some(Popup::Picker { .. })), "global mapping opens the connection picker");
+        press(&mut app, "<Esc>");
+        app.focus(Pane::Explorer);
+        press(&mut app, "<C-p>");
+        assert!(matches!(app.popup, Some(Popup::Help { .. })), "the explorer's own mapping wins over the global one");
+    }
+
+    #[test]
+    fn keymaps_screen_lists_mappable_keys() {
+        let app = App::new(vec![]);
+        let rows = app.keymap_rows("");
+        assert!(rows.iter().any(|r| r.ctx == "global" && r.rhs.as_deref() == Some("<leader>dc")));
+        assert!(rows.iter().any(|r| r.ctx == "normal" && r.rhs.as_deref() == Some("gg")));
+        assert!(rows.iter().all(|r| r.rhs.as_deref().is_none_or(|k| crate::keymap::parse(k).is_ok())));
+        assert!(app.keymap_rows("results").iter().all(|r| fuzzy("results", &format!("{} {} {}", r.ctx, r.keys, r.desc))));
+    }
+
+    #[test]
+    fn help_covers_leader_menu() {
+        let page = HELP_SECTIONS.iter().find(|s| s.title == "Leader menu").unwrap();
+        let documented: Vec<&str> = page.lines.iter().filter_map(|l| if let HelpLine::Key(k, _) = l { Some(*k) } else { None }).collect();
+        let (_, leader) = Pending::Leader.menu().unwrap();
+        for &(k, label) in leader {
+            let keys: Vec<String> = match label.strip_prefix('+') {
+                Some(_) => Pending::Group(k.chars().next().unwrap()).menu().unwrap().1.iter().map(|(sub, _)| format!("space {k} {sub}")).collect(),
+                None => vec![format!("space {k}")],
+            };
+            for key in keys {
+                assert!(documented.contains(&key.as_str()), "{key} is in the leader menu but not on the help page");
+            }
+        }
+        // `?` opens the page for the focused pane by index.
+        assert_eq!([2, 3, 4, 6].map(|i| HELP_SECTIONS[i].title), ["Explorer", "Query editor", "Results", "Leader menu"]);
+    }
+
+    #[test]
+    fn wraps_help_text() {
+        assert_eq!(wrap("run the whole editor", 10), ["run the", "whole", "editor"]);
+        assert_eq!(wrap("abcdefghij k", 4), ["abcd", "efgh", "ij k"]);
+        assert_eq!(wrap("", 10), [""]);
+    }
+
+    #[test]
+    fn fuzzy_matches() {
+        assert!(fuzzy("trn", "train"));
+        assert!(!fuzzy("tx", "train"));
+    }
+}

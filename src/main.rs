@@ -1,0 +1,205 @@
+mod app;
+mod db;
+mod discover;
+mod keymap;
+mod secrets;
+mod snippet;
+mod theme;
+
+use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+const USAGE: &str = "\
+usage:
+  sqlterm                         open the TUI with your saved connections
+  sqlterm <name|url|file>         open the TUI connected to a saved connection, URL or file
+  sqlterm <name|url|file> -e SQL  run SQL, print the result and exit
+  sqlterm add <name> <url|file>   save a connection
+  sqlterm rm <name>               delete a saved connection
+  sqlterm list                    list saved connections
+
+targets:
+  data.duckdb  app.db  app.sqlite    database files (.db is detected by its header; a new one is DuckDB)
+  duckdb:///path/file.duckdb     duckdb:// alone is in-memory
+  sqlite:///path/file.db
+  postgres://user:pass@host:5432/db   (?sslmode=require|verify-ca|verify-full; also cockroachdb:// redshift:// supabase://)
+  mysql://user:pass@host:3306/db      (mariadb:// too; ?ssl-mode=required|verify_ca|verify_identity)
+  sqlserver://host:1433;user=sa;password=...;databaseName=master;trustServerCertificate=true
+  md:db  clickhouse://  trino://  presto://  libsql://  d1://  surrealdb://  databricks://  bigquery://  snowflake://
+  ...?ssh=user@jumphost[:port]&ssh_password=...|ssh_key=path   tunnel any network URL through SSH
+  sales.parquet  .csv .tsv .json .ndjson .jsonl (also .gz, local or URL)
+                                 a data file, opened as a view in in-memory DuckDB
+
+In the TUI, press ? for help.";
+
+/// name -> url, stored as JSON.
+type Connections = BTreeMap<String, String>;
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct HistoryEntry {
+    pub sql: String,
+    /// Unix seconds of the last run.
+    pub at: i64,
+    #[serde(default)]
+    pub starred: bool,
+}
+
+/// connection name -> queries, most recent first.
+pub type History = BTreeMap<String, Vec<HistoryEntry>>;
+
+/// connection name -> query name -> SQL.
+pub type Saved = BTreeMap<String, BTreeMap<String, String>>;
+
+/// UI settings, in settings.json.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub theme: String,
+    /// Vim-style modal editing in the query editor; off, it always types.
+    #[serde(default = "yes")]
+    pub vim: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { theme: String::new(), vim: true }
+    }
+}
+
+pub fn load_settings() -> Settings {
+    read_json("settings.json").unwrap_or_default()
+}
+
+pub fn save_settings(settings: &Settings) -> Result<()> {
+    write_json("settings.json", settings)
+}
+
+fn store_path(file: &str) -> Result<PathBuf> {
+    let config = dirs::config_dir().context("no config dir")?;
+    let dir = config.join("sqlterm");
+    // The app was called rlduck: carry its connections, history and settings over once.
+    if !dir.exists() && config.join("rlduck").is_dir() {
+        _ = std::fs::rename(config.join("rlduck"), &dir);
+    }
+    Ok(dir.join(file))
+}
+
+pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(file: &str) -> Result<T> {
+    match std::fs::read_to_string(store_path(file)?) {
+        Ok(s) => serde_json::from_str(&s).with_context(|| format!("corrupt {file}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn write_json(file: &str, value: &impl serde::Serialize) -> Result<()> {
+    let path = store_path(file)?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    // URLs and queries may hold passwords; keep the files private to the user.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    use std::io::Write;
+    opts.open(&path)?.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
+    Ok(())
+}
+
+/// Saved connections with their secrets read back from the keyring.
+/// Saved connections as stored: secrets stay `<keyring>` placeholders until a connection is used
+/// (`secrets::load`), so starting sqlterm doesn't ask the keyring for every password.
+fn load() -> Result<Connections> {
+    read_json::<Connections>("connections.json")
+}
+
+/// Saves connections, moving their secrets to the keyring (and dropping those of deleted connections).
+fn save(conns: &Connections) -> Result<()> {
+    let old: Connections = read_json("connections.json").unwrap_or_default();
+    old.keys().filter(|n| !conns.contains_key(*n)).for_each(|n| secrets::forget(n));
+    write_json("connections.json", &conns.iter().map(|(n, u)| (n.clone(), secrets::store(n, u))).collect::<Connections>())
+}
+
+pub fn load_history() -> Result<History> {
+    read_json("query_history.json")
+}
+
+pub fn save_history(history: &History) -> Result<()> {
+    write_json("query_history.json", history)
+}
+
+pub fn load_saved() -> Result<Saved> {
+    read_json("saved_queries.json")
+}
+
+pub fn save_saved(saved: &Saved) -> Result<()> {
+    write_json("saved_queries.json", saved)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(i) = theme::find(&load_settings().theme) {
+        theme::set(i);
+    }
+    let mut conns = load()?;
+    match args.as_slice() {
+        [] => app::run(conns.into_iter().collect(), None),
+        ["-h" | "--help"] => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        ["list"] => {
+            // The stored form, so passwords stay hidden.
+            read_json::<Connections>("connections.json")?.iter().for_each(|(n, u)| println!("{n}\t{u}"));
+            Ok(())
+        }
+        ["add", name, url] => {
+            conns.insert(name.to_string(), url.to_string());
+            save(&conns)
+        }
+        ["rm", name] => {
+            if conns.remove(*name).is_none() {
+                bail!("no connection named {name:?}");
+            }
+            save(&conns)
+        }
+        [target, "-e", sql] => {
+            let url = conns.get(*target).map_or(target.to_string(), |u| secrets::load(target, u));
+            let (mut db, notes) = db::open_with_notes(&url)?;
+            for note in notes {
+                eprintln!("{note}");
+            }
+            print!("{}", format_table(&db.query(sql)?));
+            Ok(())
+        }
+        [target] => {
+            let url = conns.get(*target).cloned().unwrap_or(target.to_string());
+            app::run(conns.into_iter().collect(), Some((target.to_string(), url)))
+        }
+        _ => bail!("{USAGE}"),
+    }
+}
+
+fn format_table(t: &db::Table) -> String {
+    let widths: Vec<usize> =
+        (0..t.headers.len()).map(|i| t.rows.iter().map(|r| r[i].chars().count()).chain([t.headers[i].chars().count()]).max().unwrap()).collect();
+    let line = |cells: &[String]| {
+        let padded: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
+        padded.join(" | ").trim_end().to_string() + "\n"
+    };
+    let mut out = line(&t.headers);
+    out += &(widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>().join("-+-") + "\n");
+    t.rows.iter().for_each(|r| out += &line(r));
+    out + &format!("({} rows)\n", t.rows.len())
+}
+
+#[test]
+fn formats_aligned() {
+    let t = db::Table { headers: vec!["id".into(), "name".into()], rows: vec![vec!["10".into(), "a".into()]], types: vec![] };
+    assert_eq!(format_table(&t), "id | name\n---+-----\n10 | a\n(1 rows)\n");
+}
