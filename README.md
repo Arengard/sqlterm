@@ -137,12 +137,20 @@ DuckDB connections run `~/.duckdbrc` first, the same way the `duckdb` CLI does, 
 ## Results
 
 - **Moving around:** move with `h j k l`, `w b`, `gg G` and `ctrl+d/u`. `f` jumps to a column by fuzzy name.
-- **Layouts:** `t` switches between five, and the choice is remembered:
-  - **standard:** lines between columns, types under the names, zebra stripes.
+- **Layouts:** `t` (or `space u t`) switches between six, and the choice is remembered:
+  - **clean**, the default: no lines between columns, a short type mark after each name (`#` int, `##` bigint, `#.#` decimal, `s` text, `ts` timestamp, `t/f` boolean, `{j}` JSON…), a rule under the header and a scrollbar.
+  - **boxed:** lines between columns, the full type under each name.
   - **grid:** also lines between rows.
-  - **minimal:** no vertical lines, like psql.
+  - **minimal:** like psql.
   - **compact:** names only and no padding, for the most data on screen.
   - **record:** one row at a time, a field per line. `h`/`l` change the row and `j`/`k` the field.
+- **Reading the grid:**
+  - `∅` is NULL, so the text `'NULL'` is never mistaken for one.
+  - `✓` and `✗` mark booleans, and `…⏎` marks a value with more lines.
+  - `◂` and `▸` show that columns are scrolled out of view, and `▴`/`▾` mark the sorted column.
+  - The cursor's whole column is tinted, and a dimmer cursor stays when the pane loses focus.
+  - The bottom border shows the row, the column with its full type, and the sort.
+  - Columns are sized to their content up to 30% of the screen, and leftover space goes back to columns that were cut. Id columns keep their digits together.
 - **Shaping the table:**
   - `#` turns number formatting on or off: thousands separators, and decimals lined up on the point. Copies and exports keep the plain values.
   - `<` and `>` resize the current column, and `=` fits every column to its content.

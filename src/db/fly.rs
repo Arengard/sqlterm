@@ -189,6 +189,8 @@ fn parse(text: &str) -> Result<Table> {
                 }
                 rec.push(if tok[..1].eq_ignore_ascii_case("x") && tok.len() >= 3 && tok.ends_with('\'') {
                     format!("<{} bytes>", (tok.len() - 3) / 2)
+                } else if tok == "NULL" {
+                    super::NULL.to_string()
                 } else {
                     tok.to_string()
                 });
@@ -255,7 +257,7 @@ mod tests {
         rw.query("INSERT INTO t VALUES (1, 'it''s, a\nnew line', 1.5, x'00ff'), (2, NULL, -3, NULL)").unwrap();
         let t = rw.query("SELECT * FROM t ORDER BY id").unwrap();
         assert_eq!(t.headers, ["id", "name", "n", "b"]);
-        assert_eq!(t.rows, [vec!["1", "it's, a\nnew line", "1.5", "<2 bytes>"], vec!["2", "NULL", "-3.0", "NULL"]]);
+        assert_eq!(t.rows, [vec!["1", "it's, a\nnew line", "1.5", "<2 bytes>"], vec!["2", crate::db::NULL, "-3.0", crate::db::NULL]]);
         let e = rw.query("SELECT nope FROM nothing").err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("error"), "{e}");
         assert_eq!(rw.query("SELECT 1 AS x").unwrap().rows, [vec!["1"]], "the session goes on after an error");

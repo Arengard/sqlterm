@@ -13,7 +13,9 @@ use ratatui::crossterm::{execute, terminal};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Cell, Clear, List, ListState, Paragraph, Row, Table as TableWidget, TableState, Wrap};
+use ratatui::widgets::{
+    Block, Cell, Clear, List, ListState, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table as TableWidget, TableState, Wrap,
+};
 use ratatui::{DefaultTerminal, Frame};
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{LazyLock, mpsc};
@@ -1111,7 +1113,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("S", "Remove the sort."),
             H::Key(
                 "t",
-                "Switch the table layout, in turn: standard (lines between columns, types under the names, stripes), grid (also lines between rows), minimal (no vertical lines, like psql), compact (names only, no padding: the most data on screen) and record (one row at a time, a field per line; h/l change the row, j/k the field). It's remembered in settings.json.",
+                "Switch the table layout, in turn: clean (the default: no lines between columns, the type as a short mark after each name such as # ## #.# s ts t/f {j}), boxed (lines between columns, full types under the names), grid (also lines between rows), minimal (like psql), compact (names only, no padding: the most data on screen) and record (one row at a time, a field per line; h/l change the row, j/k the field). It's remembered in settings.json.",
             ),
             H::Key(
                 "#",
@@ -1122,6 +1124,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key(
                 "|",
                 "Freeze the columns up to the cursor, so they stay on the left while you scroll right. A thick line marks the edge. | on the last frozen column unfreezes.",
+            ),
+            H::Key(
+                "reading the grid",
+                "∅ is NULL (the text NULL shows as text). ✓ and ✗ mark booleans, …⏎ a value with more lines (enter shows it all), ◂ and ▸ columns scrolled out of view, ▴ and ▾ the sorted column. The cursor's column is tinted too. The bottom line shows the row, the column and its type, and the sort.",
             ),
             H::Key(
                 "v  V  enter",
@@ -1160,7 +1166,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("uuids", "Purple."),
             H::Key("json, lists", "Pale green."),
             H::Key("binary", "Dark grey."),
-            H::Key("NULL", "Dark grey italic."),
+            H::Key("NULL", "∅ in dark grey, so a NULL is never mistaken for the text NULL."),
             H::Key("text", "Default colour."),
         ],
     },
@@ -1247,7 +1253,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Blank,
             H::Text("+ui"),
             H::Key("space u C", "Pick a colorscheme, with a live preview."),
-            H::Key("space u t", "Switch the results table to the next layout: standard, grid, minimal, compact, record."),
+            H::Key("space u t", "Switch the results table to the next layout: clean, boxed, grid, minimal, compact, record."),
             H::Key("space u v", "Turn vim mode in the query editor off (it always types, like a plain text box) or back on."),
             H::Key("space u k", "Keymaps: your mappings and every key you can map. Pick a key, press the new key you want for it."),
             H::Blank,
@@ -1550,7 +1556,7 @@ impl App {
             res_col: 0,
             res_col_off: 0,
             res_height: 10,
-            layout: TableLayout::Standard,
+            layout: TableLayout::Clean,
             res_widths: vec![],
             res_filter: String::new(),
             res_filtering: false,
@@ -2376,9 +2382,13 @@ impl App {
                 let t = self.table();
                 let row = &t.rows[r];
                 let text = match c {
-                    'c' => row.get(self.res_col).cloned().unwrap_or_default(),
-                    'y' => row.join("\t"),
-                    'a' => std::iter::once(&t.headers).chain(self.res_rows.iter().map(|&i| &t.rows[i])).map(|r| r.join("\t")).collect::<Vec<_>>().join("\n"),
+                    'c' => row.get(self.res_col).map_or("", |v| db::shown(v)).to_string(),
+                    'y' => row.iter().map(|v| db::shown(v)).collect::<Vec<_>>().join("\t"),
+                    'a' => std::iter::once(&t.headers)
+                        .chain(self.res_rows.iter().map(|&i| &t.rows[i]))
+                        .map(|r| r.iter().map(|v| db::shown(v)).collect::<Vec<_>>().join("\t"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                     'f' => return self.pending = Some(Pending::ResultsYF),
                     'e' => return self.pending = Some(Pending::Group('x')),
                     _ => return,
@@ -3682,7 +3692,8 @@ impl App {
     fn apply_res_filter(&mut self) {
         let needle = self.res_filter.to_lowercase();
         let rows = &self.table().rows;
-        let mut res_rows: Vec<usize> = (0..rows.len()).filter(|&i| needle.is_empty() || rows[i].iter().any(|c| c.to_lowercase().contains(&needle))).collect();
+        let mut res_rows: Vec<usize> =
+            (0..rows.len()).filter(|&i| needle.is_empty() || rows[i].iter().any(|c| db::shown(c).to_lowercase().contains(&needle))).collect();
         if let Some((col, asc)) = self.sort {
             res_rows.sort_by(|&a, &b| {
                 let (x, y) = (&rows[a][col], &rows[b][col]);
@@ -3758,7 +3769,7 @@ impl App {
             for k in key {
                 let (here, there) = key_ends(k, incoming);
                 match headers.iter().position(|h| same(h, here.2)).map(|i| row[i].as_str()) {
-                    Some("NULL") => return self.status = Err(format!("{} is NULL: no row to go to", here.2)),
+                    Some(db::NULL) => return self.status = Err(format!("{} is NULL: no row to go to", here.2)),
                     Some(v) => conds.push(format!("{} = {}", db::quote_ident(q, there.2), db::lit(v))),
                     None => return self.status = Err(format!("the results lack {}, part of the key", here.2)),
                 }
@@ -3806,7 +3817,7 @@ impl App {
         let key_cols = if !key_cols.is_empty() && key_cols.len() == pk.len() { key_cols } else { (0..headers.len()).collect() };
         let row = &t.rows[r];
         let cond = |i: usize| match row[i].as_str() {
-            "NULL" => format!("{} IS NULL", db::quote_ident(q, &headers[i])),
+            db::NULL => format!("{} IS NULL", db::quote_ident(q, &headers[i])),
             v => format!("{} = {}", db::quote_ident(q, &headers[i]), db::lit(v)),
         };
         let wh = key_cols.into_iter().map(cond).collect::<Vec<_>>().join(" AND ");
@@ -4044,7 +4055,7 @@ impl App {
             KeyCode::Char('v' | 'V') | KeyCode::Enter => {
                 let Some(&r) = self.res_rows.get(self.res_sel) else { return true };
                 let t = self.table();
-                let Some(value) = t.rows[r].get(self.res_col).cloned() else { return true };
+                let Some(value) = t.rows[r].get(self.res_col).map(|v| db::shown(v).to_string()) else { return true };
                 let tree = JsonTree::parse(&value);
                 self.popup = Some(Popup::Value { column: t.headers[self.res_col].clone(), value, tree });
             }
@@ -4895,8 +4906,10 @@ impl App {
         let kinds = current.map_or(&[][..], |r| &r.kinds);
         let kind = |i: usize| kinds.get(i).map_or(ValueKind::Other, |c| c.1);
         let numeric = |i| matches!(kind(i), ValueKind::Integer | ValueKind::Float | ValueKind::Decimal);
+        let clean = layout == TableLayout::Clean;
         let grid = layout == TableLayout::Grid;
-        let types_line = matches!(layout, TableLayout::Standard | TableLayout::Grid);
+        let types_line = matches!(layout, TableLayout::Boxed | TableLayout::Grid);
+        let header_rule = matches!(layout, TableLayout::Clean | TableLayout::Minimal);
         let pad = if layout == TableLayout::Compact { 0 } else { 1 };
         let row_h = if grid { 2 } else { 1 };
         let head_h: u16 = if layout == TableLayout::Compact { 1 } else { 2 };
@@ -4909,63 +4922,101 @@ impl App {
             self.res_off = self.res_sel + 1 - height;
         }
         // Numbers are shown formatted (copies and exports keep the raw text); decimals pad to the column's longest fraction.
+        // Ids keep their digits together: 1,001 reads wrong for a key.
         let fmt = self.settings.number_format;
+        let is_id = |i: usize| {
+            let h = &t.headers[i];
+            h.eq_ignore_ascii_case("id") || h.to_ascii_lowercase().ends_with("_id") || h.ends_with("Id")
+        };
+        let grouped = |i: usize| fmt && numeric(i) && !is_id(i);
         let sample = || t.rows.iter().take(1000);
         let frac: Vec<usize> = (0..n)
-            .map(|i| match fmt && numeric(i) {
+            .map(|i| match grouped(i) {
                 true => sample().filter(|r| show_number(&r[i], 0).is_some()).filter_map(|r| r[i].split_once('.').map(|(_, d)| d.len())).max().unwrap_or(0),
                 false => 0,
             })
             .collect();
-        let show = |i: usize, v: &str| match fmt && numeric(i) {
-            true => show_number(v, frac[i]).unwrap_or_else(|| v.to_string()),
-            false => v.to_string(),
+        let show = |i: usize, v: &str| show_value(v, kind(i), grouped(i).then_some(frac[i]));
+        // The header's muted suffix: the type glyph (clean), the sort mark.
+        let suffix = |i: usize| {
+            let glyph = if clean { type_glyph(kind(i), kinds.get(i).map_or("", |c| c.0.as_str())) } else { "" };
+            let sort = match self.sort {
+                Some((c, true)) if c == i => "▴",
+                Some((c, false)) if c == i => "▾",
+                _ => "",
+            };
+            [glyph, sort].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
         };
-        // Size each column from a sample of rows, its name and its type label, unless resized with < > or fitted with =.
+        // Size each column from a sample of rows, its header and its type label: at most 30% of the screen
+        // (40% at least 20 wide), as wide as its content with =, or as set with < >.
         let fit_all = current.is_some_and(|r| r.fit);
-        let mut widths: Vec<usize> = (0..n)
+        let cap = if fit_all { 200 } else { (area.width as usize * 3 / 10).max(20) };
+        let want: Vec<usize> = (0..n)
             .map(|i| {
                 let label = if types_line { kinds.get(i).map_or(0, |c| c.0.width()) } else { 0 };
-                let auto = sample().map(|r| show(i, &r[i]).width()).chain([t.headers[i].width(), label]).max().unwrap_or(0);
-                let auto = auto.clamp(3, if fit_all { 200 } else { 40 });
-                current.and_then(|r| r.widths.get(i).copied().flatten()).unwrap_or(auto)
+                let head = t.headers[i].width() + suffix(i).width() + usize::from(!suffix(i).is_empty());
+                // A multi-line value shows its first line and …⏎.
+                let shown_w = |v: String| v.split_once('\n').map_or(v.width(), |(a, _)| a.width() + 2);
+                sample().map(|r| shown_w(show(i, &r[i]))).chain([head, label]).max().unwrap_or(0).clamp(3, 200)
             })
             .collect();
-        self.res_widths = widths.clone();
+        let set = |i: usize| current.and_then(|r| r.widths.get(i).copied().flatten());
+        let mut widths: Vec<usize> = (0..n).map(|i| set(i).unwrap_or(want[i].min(cap))).collect();
         // Frozen columns stay on the left; the rest scroll so the cursor column is on screen.
-        let extra = 2 * pad + 1; // padding plus the separator after each column
+        let frozen = current.map_or(0, |r| r.frozen).min(n);
+        // The clean layout has no line between columns, only the padding; frozen columns end with ║.
+        let sep_w = |i: usize| usize::from(!(clean && i + 1 != frozen));
+        let col_w = |w: &[usize], i: usize| w[i] + 2 * pad + sep_w(i);
         let gutter = t.rows.len().max(1).to_string().len() + 1;
         let room_all = (area.width as usize).saturating_sub(2 + gutter + 1);
-        let frozen = current.map_or(0, |r| r.frozen).min(n);
-        let room = room_all.saturating_sub(widths[..frozen].iter().map(|w| w + extra).sum::<usize>());
+        let room = room_all.saturating_sub((0..frozen).map(|i| col_w(&widths, i)).sum::<usize>());
         self.res_col_off = self.res_col_off.max(frozen).min(self.res_col.max(frozen));
-        while self.res_col_off < self.res_col && widths[self.res_col_off..=self.res_col].iter().map(|w| w + extra).sum::<usize>() > room {
+        while self.res_col_off < self.res_col && (self.res_col_off..=self.res_col).map(|i| col_w(&widths, i)).sum::<usize>() > room {
             self.res_col_off += 1;
         }
         let first = self.res_col_off.min(n);
         // Render only the columns that fit: overflowing Length constraints make ratatui squeeze the leading ones to zero.
         let mut used = 0;
         let fits = (first..n).take_while(|&i| {
-            used += widths[i] + extra;
+            used += col_w(&widths, i);
             used <= room
         });
         let mut last = fits.last().map_or(first + 1, |i| i + 1).min(n);
-        // Show the next column cut down to the leftover space, so it's clear more columns follow.
-        let rest = room.saturating_sub(widths[first..last].iter().map(|w| w + extra).sum::<usize>());
-        if last < n && rest >= 3 + extra {
-            widths[last] = rest - extra;
+        let rest = room.saturating_sub((first..last).map(|i| col_w(&widths, i)).sum::<usize>());
+        if last < n && rest >= 3 + 2 * pad + sep_w(last) {
+            // Show the next column cut down to the leftover space, so it's clear more columns follow.
+            widths[last] = rest - 2 * pad - sep_w(last);
             last += 1;
+        } else if last == n {
+            // Everything fits: give the room left to columns that were cut short, narrowest first.
+            let mut left = rest;
+            let mut cut: Vec<usize> = (first..last).filter(|&i| set(i).is_none() && want[i] > widths[i]).collect();
+            cut.sort_by_key(|&i| widths[i]);
+            for i in cut {
+                let more = (want[i] - widths[i]).min(left);
+                widths[i] += more;
+                left -= more;
+            }
         }
+        self.res_widths = widths.clone();
         let visible: Vec<usize> = (0..frozen).chain(first..last).collect();
         let hidden = (first - frozen, n - last);
 
         let th = theme::get();
         let muted = Style::new().fg(th.muted);
-        // A thick line marks where the frozen columns end.
         let sep = |i: usize| match (i + 1 == frozen, layout) {
-            (true, _) => "┃",
+            (true, _) => "║",
+            (false, TableLayout::Clean) => "",
             (false, TableLayout::Minimal) => " ",
             _ => "│",
+        };
+        // Where a separator meets a horizontal rule.
+        let joint = |s: &str, end: bool| match s {
+            "║" => "╫",
+            "" => "",
+            " " => "─",
+            _ if end => "┤",
+            _ => "┼",
         };
         let text = |s: &str, w: usize, right: bool| {
             let padded = fit_cell(s, w, right);
@@ -4979,88 +5030,123 @@ impl App {
             let mut cells = vec![cell(Line::styled(format!("{num:>w$}", w = gutter - 1), num_style), &"─".repeat(gutter)), cell(Line::styled("│", muted), "┼")];
             for &i in &visible {
                 let v = &values[i];
-                let style = if v == "NULL" { muted.italic() } else { kind_style(kind(i), v) };
-                cells.push(cell(Line::styled(text(&show(i, v), widths[i], numeric(i)), style), &"─".repeat(widths[i] + 2 * pad)));
-                let joint = match sep(i) {
-                    " " => "─",
-                    _ if Some(&i) == visible.last() => "┤",
-                    _ => "┼",
+                let style = if v == db::NULL { muted } else { kind_style(kind(i), v) };
+                let shown = text(&show(i, v), widths[i], numeric(i));
+                // ✓ / ✗ and the …⏎ of multi-line text are muted, the value keeps its color.
+                let spans: Vec<Span> = match shown.find(['✓', '✗']) {
+                    Some(at) => {
+                        let (lead, rest) = shown.split_at(at);
+                        let glyph_end = rest.char_indices().nth(1).map_or(rest.len(), |(j, _)| j);
+                        vec![
+                            Span::raw(lead.to_string()),
+                            Span::styled(rest[..glyph_end].to_string(), muted),
+                            Span::styled(rest[glyph_end..].to_string(), style),
+                        ]
+                    }
+                    None => match shown.find("…⏎") {
+                        Some(at) => vec![Span::styled(shown[..at].to_string(), style), Span::styled(shown[at..].to_string(), muted)],
+                        None => vec![Span::styled(shown, style)],
+                    },
                 };
-                cells.push(cell(Line::styled(sep(i), muted), joint));
+                let mut line = Line::from(spans);
+                // Frozen columns read as row labels, in the header's shade.
+                if i < frozen {
+                    line = line.style(Style::new().bg(th.header_bg));
+                }
+                cells.push(cell(line, &"─".repeat(widths[i] + 2 * pad)));
+                let s = sep(i);
+                cells.push(cell(Line::styled(s, muted), joint(s, Some(&i) == visible.last())));
             }
             cells
         };
-        // Column name, over its type in the standard and grid layouts, or over a rule in the minimal one.
-        let mut header_cells =
-            vec![Cell::from(if layout == TableLayout::Minimal { format!("\n{}", "─".repeat(gutter)) } else { String::new() }).style(muted), Cell::from("")];
+        // The header: name and muted suffix, over the type (boxed, grid) or a rule (clean, minimal).
+        let mut header_cells = vec![
+            Cell::from(Text::from(vec![
+                Line::styled(format!("{:>w$}", if hidden.0 > 0 { "◂" } else { "" }, w = gutter - 1), muted),
+                Line::styled(if header_rule { "─".repeat(gutter) } else { String::new() }, muted),
+            ])),
+            Cell::from(match layout {
+                TableLayout::Compact => "│",
+                _ if header_rule => "│\n┼",
+                _ => "│\n│",
+            })
+            .style(muted),
+        ];
         for &i in &visible {
-            let at_cursor = focused && i == self.res_col;
-            let name_style = if at_cursor { Style::new().bold().fg(th.on_badge).bg(th.accent) } else { Style::new().bold().fg(th.accent) };
-            let mut lines = vec![Line::styled(text(&t.headers[i], widths[i], numeric(i)), name_style)];
+            let at_cursor = i == self.res_col && !self.res_rows.is_empty();
+            let (name_style, suffix_style) = match (at_cursor, focused) {
+                (true, true) => (Style::new().bold().fg(th.on_badge).bg(th.accent), Style::new().fg(th.on_badge).bg(th.accent)),
+                (true, false) => (Style::new().bold().fg(th.accent).underlined(), muted),
+                _ => (Style::new().bold().fg(th.accent), muted),
+            };
+            let mut suffix = suffix(i);
+            if hidden.1 > 0 && Some(&i) == visible.last() {
+                suffix = format!("{suffix} ▸").trim_start().to_string();
+            }
+            let mut lines = vec![header_line(&t.headers[i], &suffix, widths[i], pad, numeric(i), name_style, suffix_style)];
             match layout {
-                TableLayout::Minimal => lines.push(Line::styled("─".repeat(widths[i] + 2 * pad), muted)),
+                TableLayout::Clean | TableLayout::Minimal => lines.push(Line::styled("─".repeat(widths[i] + 2 * pad), muted)),
                 TableLayout::Compact => {}
                 _ => lines.push(Line::styled(text(kinds.get(i).map_or("", |c| c.0.as_str()), widths[i], false), muted.italic())),
             }
             let s = sep(i);
             let divider = match layout {
-                TableLayout::Minimal => format!("{s}\n─"),
                 TableLayout::Compact => s.to_string(),
+                _ if header_rule => format!("{s}\n{}", joint(s, false)),
                 _ => format!("{s}\n{s}"),
             };
             header_cells.extend([Cell::from(Text::from(lines)), Cell::from(divider).style(muted)]);
         }
-        header_cells[1] = Cell::from(match layout {
-            TableLayout::Minimal => "│\n┼",
-            TableLayout::Compact => "│",
-            _ => "│\n│",
-        })
-        .style(muted);
-        let header_bg = if layout == TableLayout::Minimal { Style::new() } else { Style::new().bg(th.header_bg) };
+        let header_bg = if header_rule { Style::new() } else { Style::new().bg(th.header_bg) };
         let header = Row::new(header_cells).height(head_h).style(header_bg);
         let end = (self.res_off + height).min(self.res_rows.len());
         let rows = (self.res_off.min(end)..end).map(|i| {
-            let style = if layout == TableLayout::Standard && i % 2 == 1 { Style::new().bg(th.stripe_bg) } else { Style::new() };
-            Row::new(row_cells(&t.rows[self.res_rows[i]], self.res_rows[i] + 1, focused && i == self.res_sel)).height(row_h as u16).style(style)
+            let striped = matches!(layout, TableLayout::Clean | TableLayout::Boxed) && i % 2 == 1;
+            let style = if striped { Style::new().bg(th.stripe_bg) } else { Style::new() };
+            Row::new(row_cells(&t.rows[self.res_rows[i]], self.res_rows[i] + 1, i == self.res_sel)).height(row_h as u16).style(style)
         });
         let mut constraints = vec![Constraint::Length(gutter as u16), Constraint::Length(1)];
         for &i in &visible {
-            constraints.extend([Constraint::Length((widths[i] + 2 * pad) as u16), Constraint::Length(1)]);
+            constraints.extend([Constraint::Length((widths[i] + 2 * pad) as u16), Constraint::Length(sep_w(i) as u16)]);
         }
 
-        let pos = if self.res_rows.is_empty() { 0 } else { self.res_sel + 1 };
-        let more = if self.result().is_some_and(|r| r.more) { "+" } else { "" };
-        let mut info = format!("{pos}/{}{more} · {n} cols ", self.res_rows.len());
+        let rows_text = match self.result().is_some_and(|r| r.more) {
+            true => format!("first {} rows (more not loaded)", group_digits(self.res_rows.len())),
+            false => format!("{} rows", group_digits(self.res_rows.len())),
+        };
+        let mut info = format!("· {rows_text} · {n} cols ");
         if frozen > 0 {
             info += &format!("· {frozen} frozen ");
         }
         if hidden != (0, 0) {
-            info += &format!(
-                "· {}{}–{} shown{} ",
-                if hidden.0 > 0 { "◂ " } else { "" },
-                first + 1,
-                last,
-                if hidden.1 > 0 { format!(" ▸ {} more (l/$)", hidden.1) } else { String::new() }
-            );
+            info += &format!("· {}–{} of {n} shown ", first + 1, last);
         }
-        let block = Block::bordered().title(self.results_title(info)).border_style(border(focused));
+        let block = Block::bordered().title(self.results_title(info)).title_bottom(self.results_footer()).border_style(border(focused));
         let mut table = TableWidget::new(rows, constraints).header(header).block(block).column_spacing(0);
         let mut state = TableState::default();
-        if focused && !self.res_rows.is_empty() {
-            table = table.row_highlight_style(Style::new().bg(th.row_bg)).cell_highlight_style(Style::new().reversed().bold());
+        if !self.res_rows.is_empty() {
+            // A crosshair: the cursor row, a tint down the cursor column, the cell itself. Unfocused, a quieter cursor stays.
+            table = table.row_highlight_style(Style::new().bg(th.row_bg));
+            table = match focused {
+                true => table.column_highlight_style(Style::new().bg(column_tint(th))).cell_highlight_style(Style::new().reversed().bold()),
+                false => table.cell_highlight_style(Style::new().bold()),
+            };
             let col = visible.iter().position(|&i| i == self.res_col).unwrap_or(0);
             state.select_cell(Some((self.res_sel - self.res_off, 2 + 2 * col)));
         }
         f.render_stateful_widget(table, area, &mut state);
+        if self.res_rows.len() > height {
+            let mut bar = ScrollbarState::new(self.res_rows.len()).position(self.res_sel);
+            let track = area.inner(Margin { vertical: 1, horizontal: 0 });
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight).track_symbol(Some("│")).style(muted);
+            f.render_stateful_widget(scrollbar, track, &mut bar);
+        }
     }
 
-    /// The results title: the result tabs when a script made several, then `info`, the filter and the sort.
+    /// The results title: the result tabs when a script made several, then `info` and the filter.
     fn results_title(&self, mut info: String) -> Line<'static> {
         if self.res_filtering || !self.res_filter.is_empty() {
-            info += &format!("/{} ", self.res_filter);
-        }
-        if let Some((c, asc)) = self.sort {
-            info += &format!("· sorted by {} {} ", self.table().headers.get(c).map_or("", String::as_str), if asc { "↑" } else { "↓" });
+            info += &format!("· /{} ", self.res_filter);
         }
         if self.results.len() > 1 {
             let mut spans: Vec<Span> = self
@@ -5077,6 +5163,21 @@ impl App {
         } else {
             Line::from(format!(" Results {info}"))
         }
+    }
+
+    /// The bottom border: where the cursor is, the cursor column's full type, and the sort.
+    fn results_footer(&self) -> Line<'static> {
+        let t = self.table();
+        let Some(name) = t.headers.get(self.res_col) else { return Line::default() };
+        let more = if self.result().is_some_and(|r| r.more) { "+" } else { "" };
+        let pos = if self.res_rows.is_empty() { 0 } else { self.res_sel + 1 };
+        let ty = self.result().and_then(|r| r.kinds.get(self.res_col)).map_or("", |k| k.0.as_str());
+        let mut text =
+            format!(" row {}/{}{more} · col {}/{} {name} {ty} ", group_digits(pos), group_digits(self.res_rows.len()), self.res_col + 1, t.headers.len());
+        if let Some((c, asc)) = self.sort {
+            text += &format!("· sorted by {} {} ", t.headers.get(c).map_or("", String::as_str), if asc { "↑" } else { "↓" });
+        }
+        Line::styled(text, Style::new().fg(theme::get().muted))
     }
 
     /// The record layout: the cursor row as one field per line, name, type and value; j/k move between fields, h/l between rows.
@@ -5105,8 +5206,9 @@ impl App {
             let kind = kinds.get(i).map_or(ValueKind::Other, |c| c.1);
             let v = record.map_or("", |r| r[i].as_str());
             let numeric = matches!(kind, ValueKind::Integer | ValueKind::Float | ValueKind::Decimal);
-            let shown = if fmt && numeric { show_number(v, 0).unwrap_or_else(|| v.to_string()) } else { v.to_string() };
-            let style = if v == "NULL" { Style::new().fg(th.muted).italic() } else { kind_style(kind, v) };
+            let id = t.headers[i].eq_ignore_ascii_case("id") || t.headers[i].to_ascii_lowercase().ends_with("_id");
+            let shown = show_value(v, kind, (fmt && numeric && !id).then_some(0));
+            let style = if v == db::NULL { Style::new().fg(th.muted) } else { kind_style(kind, v) };
             Row::new(vec![
                 Cell::from(fit_cell(&t.headers[i], name_w, false)).style(Style::new().fg(th.accent).bold()),
                 Cell::from(fit_cell(kinds.get(i).map_or("", |c| c.0.as_str()), type_w, false)).style(Style::new().fg(th.muted).italic()),
@@ -5803,7 +5905,10 @@ fn tab_label(i: usize, sql: &str) -> String {
 pub fn table_text<'a>(headers: &'a [String], rows: impl Iterator<Item = &'a Vec<String>>, fmt: char) -> Option<String> {
     Some(match fmt {
         'c' => {
-            let field = |v: &String| if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.clone() };
+            let field = |v: &String| {
+                let v = db::shown(v);
+                if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.to_string() }
+            };
             std::iter::once(headers).chain(rows.map(Vec::as_slice)).map(|r| r.iter().map(field).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join("\n")
                 + "\n"
         }
@@ -5812,7 +5917,7 @@ pub fn table_text<'a>(headers: &'a [String], rows: impl Iterator<Item = &'a Vec<
                 .map(|r| {
                     let m = headers.iter().zip(r).map(|(h, v)| {
                         let v = match v.as_str() {
-                            "NULL" => serde_json::Value::Null,
+                            db::NULL => serde_json::Value::Null,
                             v => (v.parse::<i64>().ok().map(serde_json::Number::from))
                                 .or_else(|| v.parse::<f64>().ok().and_then(serde_json::Number::from_f64))
                                 .map_or(serde_json::Value::String(v.into()), serde_json::Value::Number),
@@ -5825,7 +5930,7 @@ pub fn table_text<'a>(headers: &'a [String], rows: impl Iterator<Item = &'a Vec<
             serde_json::to_string_pretty(&objs).ok()?
         }
         'm' => {
-            let line = |r: &[String]| format!("| {} |", r.iter().map(|v| v.replace('|', "\\|").replace('\n', " ")).collect::<Vec<_>>().join(" | "));
+            let line = |r: &[String]| format!("| {} |", r.iter().map(|v| db::shown(v).replace('|', "\\|").replace('\n', " ")).collect::<Vec<_>>().join(" | "));
             let sep = format!("|{}|", vec!["---"; headers.len()].join("|"));
             std::iter::once(line(headers)).chain([sep]).chain(rows.map(|r| line(r))).collect::<Vec<_>>().join("\n") + "\n"
         }
@@ -5849,8 +5954,10 @@ fn select_source(sql: &str, dialect: &str) -> Option<Option<(Option<String>, Str
 /// How the results grid is drawn (`t` cycles, saved in settings.json).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum TableLayout {
+    /// The default: no lines between columns, the type as a glyph after the name, a rule under the header.
+    Clean,
     /// Lines between columns, column types under the names, zebra stripes.
-    Standard,
+    Boxed,
     /// Standard plus a line between rows.
     Grid,
     /// No vertical lines; a rule under the names, like psql.
@@ -5862,14 +5969,18 @@ enum TableLayout {
 }
 
 impl TableLayout {
-    const ALL: [TableLayout; 5] = [TableLayout::Standard, TableLayout::Grid, TableLayout::Minimal, TableLayout::Compact, TableLayout::Record];
+    const ALL: [TableLayout; 6] = [TableLayout::Clean, TableLayout::Boxed, TableLayout::Grid, TableLayout::Minimal, TableLayout::Compact, TableLayout::Record];
 
     fn name(self) -> &'static str {
-        ["standard", "grid", "minimal", "compact", "record"][self as usize]
+        ["clean", "boxed", "grid", "minimal", "compact", "record"][self as usize]
     }
 
+    /// `standard` was boxed's name before clean became the default.
     fn parse(name: &str) -> TableLayout {
-        TableLayout::ALL.into_iter().find(|l| l.name() == name).unwrap_or(TableLayout::Standard)
+        match name {
+            "standard" => TableLayout::Boxed,
+            _ => TableLayout::ALL.into_iter().find(|l| l.name() == name).unwrap_or(TableLayout::Clean),
+        }
     }
 
     fn next(self) -> TableLayout {
@@ -5900,21 +6011,101 @@ fn show_number(v: &str, frac: usize) -> Option<String> {
     }
 }
 
+/// A value as the grid shows it: ∅ for NULL, ✓ / ✗ before booleans, numbers grouped with their fraction padded
+/// to `frac` places when `frac` is given.
+fn show_value(v: &str, kind: ValueKind, frac: Option<usize>) -> String {
+    if v == db::NULL {
+        return "∅".into();
+    }
+    match (kind, frac) {
+        (ValueKind::Bool, _) if matches!(v, "true" | "t") => format!("✓ {v}"),
+        (ValueKind::Bool, _) if matches!(v, "false" | "f") => format!("✗ {v}"),
+        (_, Some(frac)) => show_number(v, frac).unwrap_or_else(|| v.to_string()),
+        _ => v.to_string(),
+    }
+}
+
+/// A short mark for a column's type in the clean header, like harlequin's: # int, ## bigint, #.# decimal, s text...
+fn type_glyph(kind: ValueKind, label: &str) -> &'static str {
+    use ValueKind::*;
+    let label = label.to_ascii_lowercase();
+    match kind {
+        Integer if ["big", "int8", "long", "huge"].iter().any(|b| label.contains(b)) => "##",
+        Integer => "#",
+        Float | Decimal => "#.#",
+        Text => "s",
+        Bool => "t/f",
+        Date => "d",
+        Time => "t",
+        Timestamp if label.contains("tz") || label.contains("zone") || label.contains("offset") => "tz",
+        Timestamp => "ts",
+        Interval => "|-|",
+        Uuid => "uid",
+        Json => "{j}",
+        Nested if label.contains('[') || label.contains("list") || label.contains("array") => "[]",
+        Nested => "{}",
+        Binary => "0b",
+        Other => "",
+    }
+}
+
+/// A header cell: the name in `name_style`, then the muted `suffix` (type glyph, sort mark), cut and padded to
+/// `w` like a value, right-aligned over numbers.
+fn header_line(name: &str, suffix: &str, w: usize, pad: usize, right: bool, name_style: Style, suffix_style: Style) -> Line<'static> {
+    let suffix_w = if suffix.is_empty() { 0 } else { suffix.width() + 1 };
+    let name = fit_cell(name, w.saturating_sub(suffix_w).max(1), false).trim().to_string();
+    let fill = " ".repeat(w.saturating_sub(name.width() + suffix_w));
+    let pad = " ".repeat(pad);
+    let mut spans = vec![Span::styled(pad.clone(), suffix_style)];
+    if right {
+        spans.push(Span::styled(fill.clone(), suffix_style));
+    }
+    spans.push(Span::styled(name, name_style));
+    if !suffix.is_empty() {
+        spans.push(Span::styled(format!(" {suffix}"), suffix_style));
+    }
+    if !right {
+        spans.push(Span::styled(fill, suffix_style));
+    }
+    spans.push(Span::styled(pad, suffix_style));
+    Line::from(spans)
+}
+
+/// The tint down the cursor column: halfway between the background and the cursor row's.
+fn column_tint(th: &theme::Theme) -> ratatui::style::Color {
+    use ratatui::style::Color::Rgb;
+    match (th.bg, th.row_bg) {
+        (Rgb(r1, g1, b1), Rgb(r2, g2, b2)) => {
+            Rgb(((r1 as u16 + r2 as u16) / 2) as u8, ((g1 as u16 + g2 as u16) / 2) as u8, ((b1 as u16 + b2 as u16) / 2) as u8)
+        }
+        _ => th.stripe_bg,
+    }
+}
+
+/// 1204 -> 1,204.
+fn group_digits(n: usize) -> String {
+    show_number(&n.to_string(), 0).unwrap_or_default()
+}
+
 /// A cell's text in exactly `w` terminal columns plus a space each side: cut with … or padded, by display width,
 /// so wide characters (CJK, emoji) keep the columns aligned.
 fn fit_cell(s: &str, w: usize, right: bool) -> String {
     use unicode_width::UnicodeWidthChar;
-    let mut s = s.replace(['\n', '\r', '\t'], " ");
-    if s.width() > w {
+    // A multi-line value shows its first line, then …⏎.
+    let (first, more) = s.split_once('\n').map_or((s, false), |(a, _)| (a, true));
+    let mut s = first.replace(['\r', '\t'], " ");
+    let mark = if more { "…⏎" } else { "…" };
+    if more || s.width() > w {
+        let room = w.saturating_sub(mark.width());
         let mut used = 0;
         let kept: String = s
             .chars()
             .take_while(|c| {
                 used += c.width().unwrap_or(0);
-                used < w
+                used <= room
             })
             .collect();
-        s = kept + "…";
+        s = kept + mark;
     }
     let pad = " ".repeat(w.saturating_sub(s.width()));
     if right { format!(" {pad}{s} ") } else { format!(" {s}{pad} ") }
@@ -6056,6 +6247,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shows_values_and_types_for_the_clean_grid() {
+        assert_eq!(show_value(db::NULL, ValueKind::Text, None), "∅");
+        assert_eq!(show_value("NULL", ValueKind::Text, None), "NULL", "the text NULL stays text");
+        assert_eq!(show_value("true", ValueKind::Bool, None), "✓ true");
+        assert_eq!(show_value("f", ValueKind::Bool, None), "✗ f");
+        assert_eq!(show_value("1234.5", ValueKind::Decimal, Some(2)), "1,234.5 ");
+        assert_eq!(show_value("1234", ValueKind::Integer, None), "1234", "ids aren't grouped");
+        assert_eq!(type_glyph(ValueKind::Integer, "bigint"), "##");
+        assert_eq!(type_glyph(ValueKind::Timestamp, "timestamp with time zone"), "tz");
+        assert_eq!(type_glyph(ValueKind::Nested, "integer[]"), "[]");
+        assert_eq!(group_digits(1204), "1,204");
+    }
+
+    #[test]
     fn formats_numbers_for_the_grid() {
         assert_eq!(show_number("1234567", 0).as_deref(), Some("1,234,567"));
         assert_eq!(show_number("-1234.5", 3).as_deref(), Some("-1,234.5  "));
@@ -6065,7 +6270,8 @@ mod tests {
             assert_eq!(show_number(raw, 0), None, "{raw}");
         }
         assert_eq!(TableLayout::parse("grid").next().name(), "minimal");
-        assert_eq!(TableLayout::parse("nonsense"), TableLayout::Standard);
+        assert_eq!(TableLayout::parse("nonsense"), TableLayout::Clean);
+        assert_eq!(TableLayout::parse("standard"), TableLayout::Boxed);
     }
 
     #[test]
@@ -6076,6 +6282,8 @@ mod tests {
             assert_eq!(fit_cell(text, w, false).width(), w + 2, "{text} in {w}");
         }
         assert_eq!(fit_cell("東京都庁", 5, false), " 東京… ");
+        assert_eq!(fit_cell("one\ntwo", 8, false), " one…⏎    ");
+        assert_eq!(fit_cell("a long first line\nmore", 8, false), " a long…⏎ ");
     }
 
     #[test]

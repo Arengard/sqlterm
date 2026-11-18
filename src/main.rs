@@ -244,9 +244,9 @@ fn run_cli(conns: &Connections, target: &str, opts: &[&str]) -> Result<()> {
 
 fn format_table(t: &db::Table) -> String {
     let widths: Vec<usize> =
-        (0..t.headers.len()).map(|i| t.rows.iter().map(|r| r[i].chars().count()).chain([t.headers[i].chars().count()]).max().unwrap()).collect();
+        (0..t.headers.len()).map(|i| t.rows.iter().map(|r| db::shown(&r[i]).chars().count()).chain([t.headers[i].chars().count()]).max().unwrap()).collect();
     let line = |cells: &[String]| {
-        let padded: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
+        let padded: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{:<w$}", db::shown(c))).collect();
         padded.join(" | ").trim_end().to_string() + "\n"
     };
     let mut out = line(&t.headers);
