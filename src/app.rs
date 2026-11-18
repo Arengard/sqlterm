@@ -3626,16 +3626,27 @@ impl App {
 
     /// The table the current result came from: the relation after the first FROM, if it is in the explorer.
     fn result_source(&self) -> Option<(String, String)> {
-        let tokens: Vec<&str> = self.result()?.sql.split_whitespace().collect();
-        let from = tokens.iter().position(|t| t.eq_ignore_ascii_case("from"))?;
-        let parts: Vec<String> =
-            tokens.get(from + 1)?.trim_end_matches([';', ',', ')']).split('.').map(|p| p.trim_matches(['"', '`', '[', ']']).to_lowercase()).collect();
-        let (schema, name) = match parts.as_slice() {
-            [name] => (None, name),
-            [.., schema, name] => (Some(schema), name),
-            [] => return None,
+        let sql = &self.result()?.sql;
+        // The parser knows aliases, joins and subqueries; the word after FROM is the fallback where it can't parse.
+        let (schema, name) = match self.sql_dialect.and_then(|d| select_source(sql, d)) {
+            Some(found) => found?,
+            None => {
+                let tokens: Vec<&str> = sql.split_whitespace().collect();
+                let from = tokens.iter().position(|t| t.eq_ignore_ascii_case("from"))?;
+                let parts: Vec<String> =
+                    tokens.get(from + 1)?.trim_end_matches([';', ',', ')']).split('.').map(|p| p.trim_matches(['"', '`', '[', ']']).to_string()).collect();
+                match parts.as_slice() {
+                    [name] => (None, name.clone()),
+                    [.., schema, name] => (Some(schema.clone()), name.clone()),
+                    [] => return None,
+                }
+            }
         };
-        let o = self.objects.iter().find(|o| o.kind.is_relation() && o.name.to_lowercase() == *name && schema.is_none_or(|s| o.schema.to_lowercase() == *s))?;
+        let (schema, name) = (schema.map(|s| s.to_lowercase()), name.to_lowercase());
+        let o = self
+            .objects
+            .iter()
+            .find(|o| o.kind.is_relation() && o.name.to_lowercase() == *name && schema.as_ref().is_none_or(|s| o.schema.to_lowercase() == *s))?;
         Some((o.schema.clone(), o.name.clone()))
     }
 
@@ -5568,6 +5579,19 @@ pub fn table_text<'a>(headers: &'a [String], rows: impl Iterator<Item = &'a Vec<
     })
 }
 
+/// The (schema, table) a single-table SELECT reads, parsed in `dialect` (a polyglot-sql name).
+/// None if it can't be parsed; Some(None) for joins, subqueries, CTEs and set operations, whose rows no one table holds.
+fn select_source(sql: &str, dialect: &str) -> Option<Option<(Option<String>, String)>> {
+    use polyglot_sql::Expression;
+    let stmts = polyglot_sql::parse_by_name(sql, dialect).ok()?;
+    let [Expression::Select(s)] = stmts.as_slice() else { return Some(None) };
+    if !s.joins.is_empty() || s.with.is_some() || !s.lateral_views.is_empty() {
+        return Some(None);
+    }
+    let Some([Expression::Table(t)]) = s.from.as_ref().map(|f| f.expressions.as_slice()) else { return Some(None) };
+    Some(Some((t.schema.as_ref().map(|i| i.name.clone()), t.name.name.clone())))
+}
+
 /// `a/b/c` -> `a/b`; a top-level folder's parent is "".
 fn parent_folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(p, _)| p)
@@ -5691,6 +5715,26 @@ fn json_nodes(key: Option<String>, v: &serde_json::Value, depth: usize, out: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_table_a_select_reads() {
+        let src = |sql: &str| select_source(sql, "postgres");
+        let table = |schema: Option<&str>, name: &str| Some(Some((schema.map(String::from), name.to_string())));
+        assert_eq!(src("SELECT * FROM users"), table(None, "users"));
+        assert_eq!(src("select u.id from public.\"Users\" as u where u.id in (select id from bans) limit 5"), table(Some("public"), "Users"));
+        for not_one in [
+            "SELECT * FROM a JOIN b ON a.id = b.id",
+            "SELECT * FROM (SELECT 1) x",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "SELECT 1 UNION SELECT 2",
+            "SELECT 1",
+            "UPDATE t SET x = 1",
+        ] {
+            assert_eq!(src(not_one), Some(None), "{not_one}");
+        }
+        assert_eq!(src("SELECT FROM WHERE ("), None, "unparseable: fall back to the word after FROM");
+        assert_eq!(select_source("SELECT TOP 5 * FROM [dbo].[t]", "tsql"), table(Some("dbo"), "t"));
+    }
 
     #[test]
     fn translates_between_dialects() {
