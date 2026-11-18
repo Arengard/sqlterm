@@ -124,7 +124,7 @@ impl Pending {
                 ],
             ),
             Pending::Group('q') => ("+quit", &[("q", "Quit")]),
-            Pending::Group('u') => ("+ui", &[("C", "Colorscheme…"), ("v", "Toggle vim mode"), ("k", "Keymaps…")]),
+            Pending::Group('u') => ("+ui", &[("C", "Colorscheme…"), ("t", "Table layout (next)"), ("v", "Toggle vim mode"), ("k", "Keymaps…")]),
             Pending::Group('x') => ("+export", EXPORT_MENU.as_slice()),
             Pending::Window => ("Window", &[("h", "Left"), ("j", "Down"), ("k", "Up"), ("l", "Right"), ("w", "Next"), ("o", "Maximize")]),
             Pending::G => ("g", &[("g", "First line"), ("c", "Comment…"), ("r", "Run query"), ("s", "Run statement at cursor")]),
@@ -1247,6 +1247,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Blank,
             H::Text("+ui"),
             H::Key("space u C", "Pick a colorscheme, with a live preview."),
+            H::Key("space u t", "Switch the results table to the next layout: standard, grid, minimal, compact, record."),
             H::Key("space u v", "Turn vim mode in the query editor off (it always types, like a plain text box) or back on."),
             H::Key("space u k", "Keymaps: your mappings and every key you can map. Pick a key, press the new key you want for it."),
             H::Blank,
@@ -2269,6 +2270,7 @@ impl App {
                 ('u', 'C') => self.popup = Some(Popup::Themes { sel: theme::index(), before: theme::index() }),
                 ('u', 'v') => self.toggle_vim(),
                 ('u', 'k') => self.popup = Some(Popup::Keymaps { input: input(""), sel: 0, capture: None }),
+                ('u', 't') => self.next_layout(),
                 ('c', 'f') => self.format_query(),
                 ('c', 'r') => self.execute(None),
                 ('c', 's') => self.execute(Some(self.statement_at_cursor())),
@@ -2483,6 +2485,14 @@ impl App {
         let (lo, hi) = (a.min(self.tree_sel), a.max(self.tree_sel).min(items.len().saturating_sub(1)));
         // Connections given on the command line aren't saved, so there's nothing to delete or move.
         items[lo..=hi].iter().filter_map(|it| if let Item::Conn(i) = *it { self.conns[i].saved.then_some(i) } else { None }).collect()
+    }
+
+    /// Switches the results grid to the next layout and remembers it.
+    fn next_layout(&mut self) {
+        self.layout = self.layout.next();
+        self.settings.table_layout = self.layout.name().into();
+        self.save_settings();
+        self.status = Ok(format!("table layout: {} (t in the results, or space u t, for the next one)", self.layout.name()));
     }
 
     /// Saves settings.json (folders, table layout, number formatting).
@@ -3980,12 +3990,7 @@ impl App {
             KeyCode::Char('u') => self.write_dml('u'),
             KeyCode::Char('d') => self.write_dml('d'),
             KeyCode::Char('i') => self.write_dml('i'),
-            KeyCode::Char('t') => {
-                self.layout = self.layout.next();
-                self.settings.table_layout = self.layout.name().into();
-                self.save_settings();
-                self.status = Ok(format!("table layout: {} (t for the next one)", self.layout.name()));
-            }
+            KeyCode::Char('t') => self.next_layout(),
             KeyCode::Char('#') => {
                 self.settings.number_format = !self.settings.number_format;
                 self.save_settings();

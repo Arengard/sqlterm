@@ -220,7 +220,8 @@ Press `space` in any pane outside insert mode to see the menu.
 | `space c w` / `space c x` | Save the query / cancel the query |
 | `space x …` | Export the results |
 | `space e` / `space w m` | Toggle the explorer / maximize the pane |
-| `space u C` / `space u k` / `space u v` | Colorscheme / key mappings / vim mode on or off |
+| `space u C` / `space u t` | Colorscheme / next results table layout |
+| `space u k` / `space u v` | Key mappings / vim mode on or off |
 | `ctrl+h/j/k/l`, `alt+e/q/r` | Move between panes |
 | `?` | Help for the current pane |
 | `:q` `:w` `:wq` `:colorscheme name` | Commands |
