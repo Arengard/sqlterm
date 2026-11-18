@@ -10,6 +10,7 @@ base64 = "0.22.1"
 chrono = "0.4.45"
 dirs = "7.0.0"
 duckdb = { version = "1.20000.2", features = ["bundled"] }
+futures-util = { version = "0.3.34", default-features = false }
 keyring = "4.2.0"
 mysql = { version = "28.0.4", features = ["native-tls"] }
 native-tls = "0.2.18"

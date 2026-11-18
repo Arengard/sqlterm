@@ -162,8 +162,12 @@ impl Db for MySql {
                 types: cols.iter().map(|c| type_name(c).to_string()).collect(),
                 rows: vec![],
             };
+            // Every row is read so the next result set can be, but only the first ones are kept.
             for row in set {
-                t.rows.push(row?.unwrap().into_iter().zip(&binary).map(|(v, &b)| fmt_value(v, b)).collect());
+                let row = row?;
+                if t.rows.len() < super::rows_to_keep() {
+                    t.rows.push(row.unwrap().into_iter().zip(&binary).map(|(v, &b)| fmt_value(v, b)).collect());
+                }
             }
             table = Some(t);
         }

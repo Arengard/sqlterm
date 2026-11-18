@@ -573,6 +573,8 @@ struct ResultSet {
     table: Table,
     /// (type label, kind) per column, computed once.
     kinds: Vec<(String, ValueKind)>,
+    /// The query returned more rows than `Settings::max_rows`, which weren't read.
+    more: bool,
 }
 
 static NO_TABLE: Table = Table { headers: Vec::new(), rows: Vec::new(), types: Vec::new() };
@@ -1286,7 +1288,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 "These live in the sqlterm config folder: ~/Library/Application Support/sqlterm/ on macOS, ~/.config/sqlterm/ on Linux. Only your user can read them.",
             ),
             H::Key("connections.json", "Saved connections: name and URL. Passwords and tokens are in the OS keyring; the file has <keyring> in their place."),
-            H::Key("settings.json", "The colorscheme, whether vim mode is on, and the connection folders."),
+            H::Key(
+                "settings.json",
+                "The colorscheme, whether vim mode is on, the connection folders, and max_rows: how many rows of a result the TUI keeps (100000). Past that the results title shows + and the rest isn't loaded; sqlterm -e and -f always return everything.",
+            ),
             H::Key(
                 "keymaps.json",
                 "Your key mappings, by context (global, explorer, results, normal, insert, visual), in vim notation: {\"normal\": {\"H\": \"^\"}, \"global\": {\"<C-p>\": \"<leader>dc\"}}. A mapped key does what the keys it stands for do. space u k edits it for you.",
@@ -1763,7 +1768,9 @@ impl App {
         let cancel = db.canceller();
         let (tx, rx) = mpsc::channel();
         let q = sql.clone();
+        let max_rows = self.settings.max_rows;
         std::thread::spawn(move || {
+            db::set_row_limit(max_rows);
             let (tables, err) = if atomic { db::run_script_atomic(&mut *db, &q) } else { db::run_script(&mut *db, &q) };
             _ = tx.send((db, tables, err));
         });
@@ -1795,7 +1802,16 @@ impl App {
         let ddl = reselect.is_some() || tables.iter().any(|(sql, _)| is_ddl(sql));
         // A failed single statement keeps the previous result, as before scripts had tabs.
         if n > 0 {
-            self.results = tables.into_iter().map(|(sql, table)| ResultSet { kinds: table.column_kinds(), sql, table }).collect();
+            let max = self.settings.max_rows;
+            self.results = tables
+                .into_iter()
+                .map(|(sql, mut table)| {
+                    // Drivers keep one row past the limit to show there are more; HTTP ones return them all.
+                    let more = table.rows.len() > max;
+                    table.rows.truncate(max);
+                    ResultSet { kinds: table.column_kinds(), sql, table, more }
+                })
+                .collect();
             self.select_tab(n - 1);
         }
         self.error = err.as_ref().map(db::error_text);
@@ -1805,6 +1821,10 @@ impl App {
             (None, 1) => Ok(format!("{rows} rows in {elapsed:.0?}")),
             (None, n) => Ok(format!("{n} statements · {rows} rows in {elapsed:.0?}")),
         };
+        if n > 0 && self.error.is_none() && self.results.iter().any(|r| r.more) {
+            let max = self.settings.max_rows;
+            self.status = Ok(format!("showing the first {max} rows; the rest weren't loaded (max_rows in settings.json, or sqlterm -e for all)"));
+        }
         if run.atomic {
             self.status = match &self.status {
                 Err(e) => Err(format!("{e} · rolled back")),
@@ -3761,6 +3781,9 @@ impl App {
             None => std::fs::write(path, self.export_text('m').unwrap_or_default()).map(|()| self.res_rows.len()).map_err(Into::into),
         };
         self.status = match res {
+            Ok(n) if r.more => {
+                Ok(format!("exported the {n} loaded rows to {path}; the query returned more (sqlterm <connection> -f query.sql --format csv exports all)"))
+            }
             Ok(n) => Ok(format!("exported {n} rows to {path}")),
             Err(e) => err(e),
         };
@@ -4797,7 +4820,8 @@ impl App {
         }
 
         let pos = if self.res_rows.is_empty() { 0 } else { self.res_sel + 1 };
-        let mut title = format!("{pos}/{} · {} cols ", self.res_rows.len(), t.headers.len());
+        let more = if self.result().is_some_and(|r| r.more) { "+" } else { "" };
+        let mut title = format!("{pos}/{}{more} · {} cols ", self.res_rows.len(), t.headers.len());
         if hidden != (0, 0) {
             title += &format!(
                 "· {}{}–{} shown{} ",

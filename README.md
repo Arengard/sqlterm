@@ -142,6 +142,7 @@ DuckDB connections run `~/.duckdbrc` first, the same way the `duckdb` CLI does, 
 - **Following foreign keys:** `o` selects the row the foreign key under the cursor points to. `O` does the reverse and selects the rows that point at this cell, with a list to pick from when several tables do. This works when the results come from one table, and with keys over several columns.
 - **Copying:** `yc` copies the cell, `yy` the row and `ya` every visible row. `yf c`, `yf j` and `yf m` copy as CSV, JSON or Markdown.
 - **Editing data:** `u` updates the cell, `d` deletes the row and `i` inserts a row. Each one generates the SQL and asks before running it.
+- **Big results:** the TUI keeps the first 100,000 rows of a result (`max_rows` in `settings.json`), so a `SELECT *` on a huge table can't run out of memory. The row count in the title then ends in `+`. `sqlterm -e` and `-f` always return every row.
 - **Several results:** with more than one statement, each result gets a tab. `H`/`L` switches between them.
 - **Colors:** values are colored by type: numbers, negatives, booleans, dates, UUIDs, JSON and NULL.
 
@@ -232,7 +233,7 @@ sqlterm keeps its files in `~/Library/Application Support/sqlterm/` on macOS, `~
 | `connections.json` | Your connections: name to URL, with secrets moved to the keyring |
 | `query_history.json` | The last 500 queries per connection, with stars |
 | `saved_queries.json` | Saved queries per connection |
-| `settings.json` | Colorscheme, vim mode and connection folders |
+| `settings.json` | Colorscheme, vim mode, connection folders and `max_rows` |
 | `keymaps.json` | Your key mappings |
 
 If you used sqlterm when it was called rlduck, your old folder is moved here the first time you start it, and saved passwords are still read from the keyring.

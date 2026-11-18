@@ -4025,6 +4025,7 @@ dependencies = [
  "chrono",
  "dirs",
  "duckdb",
+ "futures-util",
  "keyring",
  "mysql",
  "native-tls",

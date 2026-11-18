@@ -65,6 +65,13 @@ pub struct Settings {
     /// Connection name -> folder path such as `work/prod`; connections without one sit at the top.
     #[serde(default)]
     pub folders: BTreeMap<String, String>,
+    /// Rows the TUI keeps of a result; the rest isn't read into memory.
+    #[serde(default = "default_max_rows")]
+    pub max_rows: usize,
+}
+
+fn default_max_rows() -> usize {
+    100_000
 }
 
 fn yes() -> bool {
@@ -73,7 +80,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: String::new(), vim: true, folders: BTreeMap::new() }
+        Settings { theme: String::new(), vim: true, folders: BTreeMap::new(), max_rows: default_max_rows() }
     }
 }
 

@@ -8,6 +8,21 @@ mod http;
 mod mysql;
 mod ssh;
 
+thread_local! {
+    /// Rows a query keeps on this thread; the TUI's query thread sets it so a huge result can't exhaust memory.
+    static ROW_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Keeps at most `n` rows of each result run on this thread, reading one more to tell that there are more.
+pub fn set_row_limit(n: usize) {
+    ROW_LIMIT.set(n);
+}
+
+/// How many rows a driver keeps: the limit plus one, which shows the result was cut short.
+fn rows_to_keep() -> usize {
+    ROW_LIMIT.get().saturating_add(1)
+}
+
 pub struct Table {
     pub headers: Vec<String>,
     pub rows: Vec<Vec<String>>,
@@ -1048,7 +1063,9 @@ impl Db for duckdb::Connection {
             None => vec![String::new(); headers.len()],
         };
         let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
+        while out.len() < rows_to_keep()
+            && let Some(r) = rows.next()?
+        {
             out.push((0..headers.len()).map(|i| r.get::<_, duckdb::types::Value>(i).map(fmt_duck)).collect::<Result<_, _>>()?);
         }
         Ok(Table { headers, rows: out, types })
@@ -1115,7 +1132,9 @@ impl Db for rusqlite::Connection {
         let types = stmt.columns().map(|c| c.decl_type().unwrap_or("").to_lowercase()).collect();
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
+        while out.len() < rows_to_keep()
+            && let Some(r) = rows.next()?
+        {
             out.push((0..headers.len()).map(|i| r.get_ref(i).map(fmt_sqlite)).collect::<Result<_, _>>()?);
         }
         Ok(Table { headers, rows: out, types })
@@ -1366,12 +1385,14 @@ impl Db for Pg {
                     completed = 0;
                     table = Some(Table { headers: cols.iter().map(|c| c.name().to_string()).collect(), rows: vec![], types: vec![] })
                 }
+                // shortcut: simple_query reads every row before this loop; only the kept ones become strings.
+                // Stream with tokio-postgres if huge Postgres results must stay small in memory too.
                 M::Row(r) => {
-                    let row = (0..r.len()).map(|i| r.get(i).unwrap_or("NULL").to_string()).collect();
-                    table
-                        .get_or_insert_with(|| Table { headers: r.columns().iter().map(|c| c.name().to_string()).collect(), rows: vec![], types: vec![] })
-                        .rows
-                        .push(row);
+                    let t =
+                        table.get_or_insert_with(|| Table { headers: r.columns().iter().map(|c| c.name().to_string()).collect(), rows: vec![], types: vec![] });
+                    if t.rows.len() < rows_to_keep() {
+                        t.rows.push((0..r.len()).map(|i| r.get(i).unwrap_or("NULL").to_string()).collect());
+                    }
                 }
                 M::CommandComplete(n) if table.is_none() => table = Some(Table::status(format!("{n} rows affected"))),
                 M::CommandComplete(_) => completed += 1,
@@ -1507,7 +1528,15 @@ impl Db for Mssql {
             };
             let headers = cols.iter().map(|c| c.name().to_string()).collect();
             let types = cols.iter().map(|c| format!("{:?}", c.column_type()).to_lowercase()).collect();
-            let rows = stream.into_first_result().await?.iter().map(|r| r.cells().map(|(_, d)| fmt_mssql(d)).collect()).collect();
+            use futures_util::TryStreamExt;
+            // Read every row so the connection is ready for the next query, but keep only the first ones.
+            let mut rows = vec![];
+            let mut stream = stream.into_row_stream();
+            while let Some(r) = stream.try_next().await? {
+                if rows.len() < rows_to_keep() {
+                    rows.push(r.cells().map(|(_, d)| fmt_mssql(d)).collect());
+                }
+            }
             Ok(Table { headers, rows, types })
         })
     }
@@ -2024,6 +2053,22 @@ mod tests {
         assert_eq!(lite.ddl_sql(&cases[0].0).unwrap(), cases[0].1);
         assert!(lite.ddl_sql(&cases[6].0).is_err(), "SQLite can't change a column's type");
         assert!(lite.ddl_sql(&cases[7].0).is_err(), "SQLite can't rename a view");
+    }
+
+    #[test]
+    fn row_limit_keeps_one_row_past_it() {
+        std::thread::spawn(|| {
+            set_row_limit(3);
+            for url in ["duckdb://", "sqlite://"] {
+                let mut db = open(url).unwrap();
+                let t = db.query("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 10) SELECT x FROM n").unwrap();
+                assert_eq!(t.rows.len(), 4, "{url}");
+            }
+        })
+        .join()
+        .unwrap();
+        // Other threads (the CLI, catalog reads) keep everything.
+        assert_eq!(open("duckdb://").unwrap().query("SELECT * FROM range(10)").unwrap().rows.len(), 10);
     }
 
     #[test]
