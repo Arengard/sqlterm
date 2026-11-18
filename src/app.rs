@@ -19,6 +19,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::{LazyLock, mpsc};
 use std::time::{Duration, Instant};
 use tui_textarea::{CursorMove, TextArea};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Pane {
@@ -650,6 +651,10 @@ struct App {
     tree_filtering: bool,
     editor: TextArea<'static>,
     editor_area: Rect,
+    /// The editor's first visible (row, column), tracked like tui-textarea's own viewport, which isn't public.
+    editor_top: (u16, u16),
+    /// The line visual-line mode (V) started on; the selection always covers it whole.
+    line_anchor: usize,
     mode: Mode,
     /// Name of the saved query loaded in the editor.
     doc_name: Option<String>,
@@ -1503,6 +1508,8 @@ impl App {
             tree_filtering: false,
             editor: TextArea::default(),
             editor_area: Rect::default(),
+            editor_top: (0, 0),
+            line_anchor: 0,
             mode: Mode::Normal,
             doc_name: None,
             completion: None,
@@ -1948,6 +1955,7 @@ impl App {
 
     fn set_query(&mut self, sql: &str) {
         self.editor = TextArea::new(sql.lines().map(String::from).collect());
+        self.editor_top = (0, 0);
         self.editor.move_cursor(CursorMove::Bottom);
         self.editor.move_cursor(CursorMove::End);
         self.mode = Mode::Normal;
@@ -2285,11 +2293,28 @@ impl App {
             Pending::Op(op) => self.on_operator(op, key),
             Pending::Object(op, around) => {
                 let (row, col) = self.editor.cursor();
-                let line: Vec<char> = self.editor.lines()[row].chars().collect();
-                if let Some((s, e)) = text_object(&line, col, c, around) {
-                    self.editor.move_cursor(CursorMove::Jump(row as u16, s as u16));
+                let lines = self.editor.lines();
+                // Brackets may span lines, so they search the whole buffer; words and quotes stay on the line, as in vim.
+                let (text, first_row) = if matches!(c, '(' | ')' | 'b' | '[' | ']' | '{' | '}' | 'B') {
+                    (lines.join("\n").chars().collect::<Vec<char>>(), 0)
+                } else {
+                    (lines[row].chars().collect(), row)
+                };
+                let start: usize = lines[first_row..row].iter().map(|l| l.chars().count() + 1).sum();
+                // A char offset into `text` as (row, col).
+                let pos = |mut at: usize| {
+                    let mut r = first_row;
+                    while r + 1 < lines.len() && at > lines[r].chars().count() {
+                        at -= lines[r].chars().count() + 1;
+                        r += 1;
+                    }
+                    (r as u16, at as u16)
+                };
+                if let Some((s, e)) = text_object(&text, start + col, c, around) {
+                    let (s, e) = (pos(s), pos(e));
+                    self.editor.move_cursor(CursorMove::Jump(s.0, s.1));
                     self.editor.start_selection();
-                    self.editor.move_cursor(CursorMove::Jump(row as u16, e as u16));
+                    self.editor.move_cursor(CursorMove::Jump(e.0, e.1));
                     self.apply_op(op);
                 }
             }
@@ -3446,10 +3471,9 @@ impl App {
                         self.mode = Mode::Visual;
                     }
                     KeyCode::Char('V') => {
-                        e.move_cursor(CursorMove::Head);
-                        e.start_selection();
-                        e.move_cursor(CursorMove::End);
+                        self.line_anchor = e.cursor().0;
                         self.mode = Mode::VisualLine;
+                        self.select_lines();
                     }
                     KeyCode::Char('g') => self.pending = Some(Pending::G),
                     KeyCode::Char('d') => self.pending = Some(Pending::Op(Op::Delete)),
@@ -3504,6 +3528,17 @@ impl App {
         self.editor.selection_range().map(|((r1, _), (r2, _))| (r1, r2))
     }
 
+    /// Selects whole lines from `line_anchor` to the cursor's line, in either direction, like vim's V.
+    fn select_lines(&mut self) {
+        let (anchor, row) = (self.line_anchor, self.editor.cursor().0);
+        let len = |r: usize| self.editor.lines().get(r).map_or(0, |l| l.chars().count()) as u16;
+        let (from, to) = if row >= anchor { ((anchor, 0), (row, len(row))) } else { ((anchor, len(anchor)), (row, 0)) };
+        self.editor.cancel_selection();
+        self.editor.move_cursor(CursorMove::Jump(from.0 as u16, from.1));
+        self.editor.start_selection();
+        self.editor.move_cursor(CursorMove::Jump(to.0 as u16, to.1));
+    }
+
     fn comment_selection(&mut self) {
         if let Some((r1, r2)) = self.selected_rows() {
             self.editor.cancel_selection();
@@ -3524,10 +3559,8 @@ impl App {
         }
         let line = self.mode == Mode::VisualLine;
         if self.motion(key) {
-            // shortcut: visual-line only extends downward cleanly; selecting above the anchor line misses the anchor's tail.
             if line {
-                let m = if matches!(key.code, KeyCode::Char('k') | KeyCode::Up) { CursorMove::Head } else { CursorMove::End };
-                self.editor.move_cursor(m);
+                self.select_lines();
             }
             return true;
         }
@@ -3536,7 +3569,13 @@ impl App {
             KeyCode::Char('v') if !line => self.editor.cancel_selection(),
             KeyCode::Char('V') if line => self.editor.cancel_selection(),
             KeyCode::Char('v') => self.mode = Mode::Visual,
-            KeyCode::Char('V') => self.mode = Mode::VisualLine,
+            KeyCode::Char('V') => {
+                // From v, the line the selection started on is the end the cursor isn't on.
+                let cur = self.editor.cursor().0;
+                self.line_anchor = self.selected_rows().map_or(cur, |(r1, r2)| if cur == r1 { r2 } else { r1 });
+                self.mode = Mode::VisualLine;
+                self.select_lines();
+            }
             KeyCode::Char('y') => self.apply_op(Op::Yank),
             KeyCode::Char('d' | 'x') => self.apply_op(Op::Delete),
             KeyCode::Char('c') => {
@@ -4712,6 +4751,10 @@ impl App {
         self.editor.set_cursor_style(cursor);
         self.editor.set_cursor_line_style(Style::new());
         f.render_widget(&self.editor, area);
+        // The same scrolling rule tui-textarea applies while rendering, so popups can find the cursor on screen.
+        let (row, col) = self.editor.cursor();
+        let inner = Block::bordered().inner(area);
+        self.editor_top = (next_scroll_top(self.editor_top.0, row as u16, inner.height), next_scroll_top(self.editor_top.1, col as u16, inner.width));
     }
 
     fn draw_completion(&self, f: &mut Frame) {
@@ -4719,8 +4762,9 @@ impl App {
         if self.pane != Pane::Query || self.mode != Mode::Insert {
             return;
         }
-        // shortcut: positions from the cursor's text coordinates, so the popup drifts if the editor has scrolled.
         let (row, col) = self.editor.cursor();
+        // On-screen position inside the editor's border.
+        let (row, col) = (row.saturating_sub(self.editor_top.0 as usize), col.saturating_sub(self.editor_top.1 as usize));
         let area = self.editor_area;
         let screen = f.area();
         let h = c.items.len().min(8) as u16 + 2;
@@ -4768,7 +4812,7 @@ impl App {
         let mut widths: Vec<usize> = (0..t.headers.len())
             .map(|i| {
                 let label = kinds.get(i).map_or(0, |c| c.0.chars().count());
-                t.rows.iter().take(1000).map(|r| r[i].chars().count()).chain([t.headers[i].chars().count(), label]).max().unwrap().clamp(4, 40)
+                t.rows.iter().take(1000).map(|r| r[i].width()).chain([t.headers[i].width(), label]).max().unwrap().clamp(4, 40)
             })
             .collect();
         let numeric = |i| matches!(kind(i), ValueKind::Integer | ValueKind::Float | ValueKind::Decimal);
@@ -4796,12 +4840,7 @@ impl App {
         let hidden = (cols, t.headers.len() - last);
 
         let sep = || Cell::from("│").fg(theme::get().muted);
-        let fit = |s: &str, w: usize, right: bool| {
-            let s = s.replace(['\n', '\r', '\t'], " ");
-            // shortcut: counts chars, not display width, so wide CJK/emoji cells misalign; use unicode-width if that matters.
-            let s = if s.chars().count() > w { s.chars().take(w - 1).collect::<String>() + "…" } else { s };
-            if right { format!(" {s:>w$} ") } else { format!(" {s:<w$} ") }
-        };
+        let fit = fit_cell;
         let row_cells = |values: &[String], num: usize| {
             let mut cells = vec![Cell::from(format!("{num:>w$}", w = gutter - 1)).fg(theme::get().muted), sep()];
             for (i, v) in values.iter().enumerate().take(last).skip(cols) {
@@ -5408,8 +5447,8 @@ fn find_char(line: &[char], col: usize, c: char, kind: char) -> Option<usize> {
     }
 }
 
-/// Char range [start, end) of a vim text object (w W " ' ` ( [ { and their closers) around `col` on one line.
-// shortcut: text objects never span lines; multi-line ( ) blocks need a buffer-wide scan.
+/// Char range [start, end) of a vim text object (w W " ' ` ( [ { and their closers) around `col` in `line`,
+/// which is one line, or the whole buffer joined with newlines for brackets.
 fn text_object(line: &[char], col: usize, obj: char, around: bool) -> Option<(usize, usize)> {
     if line.is_empty() {
         return None;
@@ -5592,6 +5631,37 @@ fn select_source(sql: &str, dialect: &str) -> Option<Option<(Option<String>, Str
     Some(Some((t.schema.as_ref().map(|i| i.name.clone()), t.name.name.clone())))
 }
 
+/// A cell's text in exactly `w` terminal columns plus a space each side: cut with … or padded, by display width,
+/// so wide characters (CJK, emoji) keep the columns aligned.
+fn fit_cell(s: &str, w: usize, right: bool) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut s = s.replace(['\n', '\r', '\t'], " ");
+    if s.width() > w {
+        let mut used = 0;
+        let kept: String = s
+            .chars()
+            .take_while(|c| {
+                used += c.width().unwrap_or(0);
+                used < w
+            })
+            .collect();
+        s = kept + "…";
+    }
+    let pad = " ".repeat(w.saturating_sub(s.width()));
+    if right { format!(" {pad}{s} ") } else { format!(" {s}{pad} ") }
+}
+
+/// tui-textarea's scrolling: the first visible row or column after moving the cursor to `cursor`, seeing `len` of them.
+fn next_scroll_top(prev_top: u16, cursor: u16, len: u16) -> u16 {
+    if cursor < prev_top {
+        cursor
+    } else if prev_top + len <= cursor {
+        cursor + 1 - len
+    } else {
+        prev_top
+    }
+}
+
 /// `a/b/c` -> `a/b`; a top-level folder's parent is "".
 fn parent_folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(p, _)| p)
@@ -5715,6 +5785,16 @@ fn json_nodes(key: Option<String>, v: &serde_json::Value, depth: usize, out: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cells_fit_by_display_width() {
+        assert_eq!(fit_cell("ab", 4, false), " ab   ");
+        assert_eq!(fit_cell("42", 4, true), "   42 ");
+        for (text, w) in [("東京都", 4), ("東京都", 6), ("東京都庁", 5), ("a😀b", 3), ("plain text here", 6)] {
+            assert_eq!(fit_cell(text, w, false).width(), w + 2, "{text} in {w}");
+        }
+        assert_eq!(fit_cell("東京都庁", 5, false), " 東京… ");
+    }
 
     #[test]
     fn finds_the_table_a_select_reads() {
