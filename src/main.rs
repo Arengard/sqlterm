@@ -20,6 +20,7 @@ usage:
   sqlterm add <name> <url|file>   save a connection
   sqlterm rm <name>               delete a saved connection
   sqlterm list                    list saved connections
+  sqlterm --version               print the version
 
 targets:
   data.duckdb  app.db  app.sqlite    database files (.db is detected by its header; a new one is DuckDB)
@@ -164,6 +165,10 @@ fn main() -> Result<()> {
         [] => app::run(conns.into_iter().collect(), None),
         ["-h" | "--help"] => {
             println!("{USAGE}");
+            Ok(())
+        }
+        ["-V" | "--version"] => {
+            println!("sqlterm {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         ["list"] => {

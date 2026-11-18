@@ -181,6 +181,7 @@ sqlterm <name|url|file> -f FILE  run a SQL file, print the last result and exit
 sqlterm add <name> <url|file>    save a connection
 sqlterm rm <name>                delete a saved connection
 sqlterm list                     list saved connections
+sqlterm --version                print the version
 ```
 
 ```sh
@@ -248,7 +249,7 @@ cargo test -- --ignored    # tests that need the OS keyring or live servers (see
 
 DuckDB and SQLite are compiled in, so the first build takes a few minutes and needs a C++ compiler.
 
-Releases are built by GitHub Actions when you push a `v*` tag (see `.github/workflows/release.yml`).
+Every push to `main` runs formatting, clippy and the tests on Linux, and clippy on Windows (`.github/workflows/ci.yml`). Releases are built by GitHub Actions when you push a `v*` tag (`.github/workflows/release.yml`).
 
 ## Credits
 

@@ -1287,6 +1287,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("sqlterm rm <name>", "Delete a saved connection."),
             H::Key("sqlterm list", "Print the saved connections."),
             H::Key("sqlterm -h", "Print the usage."),
+            H::Key("sqlterm --version", "Print the version."),
             H::Blank,
             H::Text("Files sqlterm writes"),
             H::Text(
