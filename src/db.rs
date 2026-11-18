@@ -467,6 +467,11 @@ pub trait Db: Send {
         false
     }
 
+    /// The SQL dialect's name in polyglot-sql, for translating queries into it. None where it has none.
+    fn sql_dialect(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Primary-key column names, in key order (empty if none or unknown).
     fn primary_key(&mut self, schema: &str, table: &str) -> Result<Vec<String>> {
         let t = self.query(&format!(
@@ -963,6 +968,10 @@ impl Db for duckdb::Connection {
          WHERE constraint_type = 'FOREIGN KEY' AND database_name = current_database()"
     }
 
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("duckdb")
+    }
+
     fn transactions(&self) -> bool {
         true
     }
@@ -1144,6 +1153,10 @@ impl Db for rusqlite::Connection {
         sqlite::FOREIGN_KEYS
     }
 
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("sqlite")
+    }
+
     fn transactions(&self) -> bool {
         true
     }
@@ -1227,6 +1240,10 @@ fn pg_sslmode(url: &str) -> (String, Option<bool>) {
 impl Db for Pg {
     fn dialect(&self) -> Dialect {
         Dialect::Postgres
+    }
+
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("postgres")
     }
 
     fn transactions(&self) -> bool {
@@ -1432,6 +1449,10 @@ impl Db for Mssql {
 
     fn dialect(&self) -> Dialect {
         Dialect::SqlServer
+    }
+
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("tsql")
     }
 
     /// SQL Server's information_schema lacks position_in_unique_constraint.

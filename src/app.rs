@@ -101,6 +101,7 @@ impl Pending {
                     ("r", "Run query"),
                     ("s", "Run statement"),
                     ("t", "Run as transaction"),
+                    ("d", "Translate dialect…"),
                     ("w", "Save query"),
                     ("W", "Save query as"),
                     ("x", "Cancel query"),
@@ -215,6 +216,10 @@ enum Popup {
         /// JSON objects and arrays also show as a foldable tree.
         tree: Option<JsonTree>,
     },
+    /// The dialect to translate the editor from (`space c d`); index into `SOURCE_DIALECTS`.
+    Translate {
+        sel: usize,
+    },
     /// Rows that reference the cell under the cursor (`O`), one (label, SELECT) per table and key.
     Follow {
         title: String,
@@ -256,7 +261,8 @@ impl Popup {
             | Popup::Themes { .. }
             | Popup::TableForm(_)
             | Popup::MoveTo { .. }
-            | Popup::Follow { .. } => None,
+            | Popup::Follow { .. }
+            | Popup::Translate { .. } => None,
         }
     }
 }
@@ -611,6 +617,12 @@ struct App {
     db: Option<Box<dyn Db>>,
     /// The connected database's identifier quote, kept while `db` is lent to a query thread.
     quote: char,
+    /// The connected database's dialect for translating queries (`space c d`), kept like `quote`.
+    sql_dialect: Option<&'static str>,
+    /// Index into `SOURCE_DIALECTS` of the dialect last translated from.
+    translate_from: usize,
+    /// The editor's text right after formatting or translating replaced it, so one undo takes it back.
+    replaced: Option<Vec<String>>,
     dialect: db::Dialect,
     snippet: Option<Snippet>,
     running: Option<Running>,
@@ -966,6 +978,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Text("A script with several statements gets one result tab per statement."),
             H::Blank,
             H::Text("Format"),
+            H::Key(
+                "space c d",
+                "Translate the query from another SQL dialect into this connection's: pick the dialect it's written in (PostgreSQL, MySQL, SQL Server, SQLite, DuckDB, Oracle, ClickHouse, Trino, Snowflake, BigQuery and more). TOP becomes LIMIT, ISNULL becomes COALESCE, and so on. The translation (by polyglot-sql) is good but not perfect, so read it before running; u undoes it.",
+            ),
             H::Key("cmd+enter  space c f", "Format the query. cmd+enter needs a terminal with the kitty keyboard protocol."),
             H::Blank,
             H::Text("Enter insert mode"),
@@ -1163,6 +1179,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("space c r", "Run the query."),
             H::Key("space c s", "Run the statement under the cursor."),
             H::Key("space c t", "Run the query as one transaction."),
+            H::Key("space c d", "Translate the query from another SQL dialect into this connection's."),
             H::Key("space c w", "Save the query."),
             H::Key("space c W", "Save the query under a new name."),
             H::Key("space c x", "Cancel the running query."),
@@ -1458,6 +1475,9 @@ impl App {
             active: None,
             db: None,
             quote: '"',
+            sql_dialect: None,
+            translate_from: 0,
+            replaced: None,
             dialect: db::Dialect::Standard,
             snippet: None,
             running: None,
@@ -1609,6 +1629,7 @@ impl App {
     /// Makes `db` the active connection. `notes` are startup problems (e.g. a failing ~/.duckdbrc line) shown instead of "connected".
     fn adopt(&mut self, i: usize, db: Box<dyn Db>, notes: &[String]) {
         self.quote = db.quote();
+        self.sql_dialect = db.sql_dialect();
         self.dialect = db.dialect();
         self.db = Some(db);
         self.active = Some(i);
@@ -1867,11 +1888,42 @@ impl App {
         if sql.trim().is_empty() {
             return;
         }
-        // Replace through a selection so the change lands on the undo stack.
-        self.editor.select_all();
-        self.editor.insert_str(format_sql(&sql));
-        self.editor.move_cursor(CursorMove::Jump(0, 0));
+        self.replace_editor(format_sql(&sql));
         self.status = Ok("formatted".into());
+    }
+
+    /// Replaces the whole editor through a selection, so the change lands on the undo stack.
+    fn replace_editor(&mut self, text: String) {
+        self.editor.select_all();
+        self.editor.insert_str(text);
+        self.editor.move_cursor(CursorMove::Jump(0, 0));
+        self.replaced = Some(self.editor.lines().to_vec());
+    }
+
+    /// Undo; a whole-editor replacement is two steps in the editor (delete, insert), undone together.
+    fn undo(&mut self) {
+        if self.replaced.take().is_some_and(|text| text == self.editor.lines()) {
+            self.editor.undo();
+        }
+        self.editor.undo();
+    }
+
+    /// Rewrites the editor from dialect `SOURCE_DIALECTS[from]` into the connection's, undoable like formatting.
+    fn translate_editor(&mut self, from: usize) {
+        self.translate_from = from;
+        let sql = self.editor.lines().join("\n");
+        let Some(to) = self.sql_dialect else { return };
+        if sql.trim().is_empty() {
+            self.status = Err("nothing to translate".into());
+            return;
+        }
+        match translate_sql(&sql, SOURCE_DIALECTS[from].1, to) {
+            Ok(out) => {
+                self.replace_editor(out);
+                self.status = Ok(format!("translated from {}; review it before running (u undoes)", SOURCE_DIALECTS[from].0));
+            }
+            Err(e) => self.status = Err(format!("can't translate from {}: {e}", SOURCE_DIALECTS[from].0)),
+        }
     }
 
     fn set_query(&mut self, sql: &str) {
@@ -2165,6 +2217,11 @@ impl App {
                 ('c', 'r') => self.execute(None),
                 ('c', 's') => self.execute(Some(self.statement_at_cursor())),
                 ('c', 't') => self.execute_atomic(None),
+                ('c', 'd') => match self.sql_dialect {
+                    Some(_) if self.active.is_some() => self.popup = Some(Popup::Translate { sel: self.translate_from }),
+                    Some(_) => self.status = Err("connect first: the query is translated into the connection's dialect".into()),
+                    None => self.status = Err("translating isn't available for this database".into()),
+                },
                 ('c', 'w') => self.save(),
                 ('c', 'W') => self.popup = Some(Popup::SaveAs(input(self.doc_name.as_deref().unwrap_or("")))),
                 ('c', 'x') => self.cancel_query(),
@@ -3306,10 +3363,14 @@ impl App {
 
     fn on_normal(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if !ctrl && key.code == KeyCode::Char('u') {
+            self.undo();
+            return true;
+        }
         if ctrl {
             match key.code {
                 KeyCode::Char('r' | 'y') => _ = self.editor.redo(),
-                KeyCode::Char('z') => _ = self.editor.undo(),
+                KeyCode::Char('z') => self.undo(),
                 _ => return false,
             }
             return true;
@@ -3344,7 +3405,6 @@ impl App {
                         e.paste();
                     }
                     KeyCode::Char('P') => _ = e.paste(),
-                    KeyCode::Char('u') => _ = e.undo(),
                     KeyCode::Char('J') => {
                         let row = e.cursor().0;
                         rewrite_lines(e, |l| {
@@ -3909,6 +3969,12 @@ impl App {
                     }
                 }
             }
+            Popup::Translate { sel } => match key.code {
+                _ if down || key.code == KeyCode::Char('j') => *sel = (*sel + 1).min(SOURCE_DIALECTS.len() - 1),
+                _ if up || key.code == KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                KeyCode::Enter => return self.translate_editor(*sel),
+                _ => {}
+            },
             Popup::Follow { choices, sel, .. } => match key.code {
                 _ if down || key.code == KeyCode::Char('j') => *sel = (*sel + 1).min(choices.len() - 1),
                 _ if up || key.code == KeyCode::Char('k') => *sel = sel.saturating_sub(1),
@@ -4823,6 +4889,15 @@ impl App {
                     &mut state,
                 );
             }
+            Popup::Translate { sel } => {
+                let to = SOURCE_DIALECTS.iter().find(|d| Some(d.1) == self.sql_dialect).map_or("this connection", |d| d.0);
+                let title = format!(" Translate from… into {to} — enter pick · esc cancel ");
+                let r = centered(area, title.chars().count() as u16 + 2, SOURCE_DIALECTS.len() as u16 + 2);
+                clear(f, r);
+                let lines: Vec<Line> = SOURCE_DIALECTS.iter().map(|(label, _)| Line::from(format!(" {label} "))).collect();
+                let mut state = ListState::default().with_selected(Some(*sel));
+                f.render_stateful_widget(List::new(lines).block(boxed(title)).highlight_style(Style::new().reversed()), r, &mut state);
+            }
             Popup::Follow { title, choices, sel } => {
                 let title = format!("{title}— enter pick · esc cancel ");
                 let w = choices.iter().map(|(l, _)| l.chars().count() + 4).max().unwrap_or(30).max(title.chars().count() + 2) as u16;
@@ -5211,6 +5286,31 @@ fn table_name(path: &str) -> String {
     if name.starts_with(|c: char| c.is_ascii_digit()) { format!("t_{name}") } else { name }
 }
 
+/// Dialects a query can be translated from: (label, polyglot-sql name).
+const SOURCE_DIALECTS: &[(&str, &str)] = &[
+    ("PostgreSQL", "postgres"),
+    ("MySQL / MariaDB", "mysql"),
+    ("SQL Server", "tsql"),
+    ("SQLite", "sqlite"),
+    ("DuckDB", "duckdb"),
+    ("Oracle", "oracle"),
+    ("ClickHouse", "clickhouse"),
+    ("Trino", "trino"),
+    ("Presto", "presto"),
+    ("Snowflake", "snowflake"),
+    ("BigQuery", "bigquery"),
+    ("Databricks", "databricks"),
+    ("Redshift", "redshift"),
+    ("Spark", "spark"),
+];
+
+/// `sql` rewritten from dialect `from` into `to` (polyglot-sql names), one statement per paragraph.
+fn translate_sql(sql: &str, from: &str, to: &str) -> Result<String, String> {
+    let opts = polyglot_sql::TranspileOptions::pretty();
+    let stmts = polyglot_sql::transpile_with_by_name(sql, from, to, &opts).map_err(|e| e.to_string())?;
+    Ok(stmts.join(";\n\n") + ";")
+}
+
 fn format_sql(sql: &str) -> String {
     let opts = sqlformat::FormatOptions { uppercase: Some(true), lines_between_queries: 2, ..Default::default() };
     sqlformat::format(sql, &sqlformat::QueryParams::None, &opts)
@@ -5567,6 +5667,18 @@ fn json_nodes(key: Option<String>, v: &serde_json::Value, depth: usize, out: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translates_between_dialects() {
+        let out = translate_sql("SELECT TOP 3 ISNULL(a, 0) FROM t; SELECT GETDATE()", "tsql", "postgres").unwrap();
+        assert!(out.contains("COALESCE(a, 0)") && out.contains("LIMIT 3") && out.ends_with("CURRENT_TIMESTAMP;"), "{out}");
+        assert_eq!(out.matches(';').count(), 2, "{out}");
+        assert!(translate_sql("SELECT FROM WHERE (", "mysql", "postgres").is_err());
+        // Every dialect sqlterm offers is one polyglot-sql was built with.
+        for (_, name) in SOURCE_DIALECTS {
+            translate_sql("SELECT 1", name, "duckdb").unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
 
     #[test]
     fn folder_paths() {

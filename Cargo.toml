@@ -14,6 +14,7 @@ keyring = "4.2.0"
 mysql = { version = "28.0.4", features = ["native-tls"] }
 native-tls = "0.2.18"
 percent-encoding = "2.3.2"
+polyglot-sql = { version = "0.14.2", default-features = false, features = ["transpile", "stacker", "dialect-postgresql", "dialect-mysql", "dialect-tsql", "dialect-sqlite", "dialect-duckdb", "dialect-oracle", "dialect-clickhouse", "dialect-trino", "dialect-presto", "dialect-snowflake", "dialect-bigquery", "dialect-databricks", "dialect-redshift", "dialect-spark"] }
 postgres = "0.19.14"
 postgres-native-tls = "0.5.3"
 ratatui = { version = "0.29", features = ["crossterm"] }
@@ -28,3 +29,7 @@ tokio-util = { version = "0.7.20", features = ["compat"] }
 tui-textarea = { version = "0.7.0", features = ["search"] }
 ureq = { version = "3.5.2", default-features = false, features = ["json", "gzip", "native-tls"] }
 url = "2.5.8"
+
+[profile.release]
+# Debug symbols aren't needed in the shipped binary.
+strip = true

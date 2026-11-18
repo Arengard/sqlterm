@@ -242,6 +242,9 @@ impl Db for Tunneled {
     fn transactions(&self) -> bool {
         self.db.transactions()
     }
+    fn sql_dialect(&self) -> Option<&'static str> {
+        self.db.sql_dialect()
+    }
     fn column_types(&self) -> &'static [&'static str] {
         self.db.column_types()
     }

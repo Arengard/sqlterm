@@ -129,6 +129,7 @@ DuckDB connections run `~/.duckdbrc` first, the same way the `duckdb` CLI does, 
 - **Snippets:** the same snippets as DataGrip: `sel`, `selw`, `selc`, `lim`/`top`, `ins` (fills in the columns), `upd`, `del`, `tab`, `view`, `col`, `joinab`. Type one and press `tab`, then use `tab` to move between the fields.
 - **Postfix snippets:** `orders.from` then `tab` becomes `select | from orders`. `.cfrom` lists every column.
 - **Formatting:** `space c f`.
+- **Translating between dialects:** `space c d` rewrites the query from the dialect you pick (PostgreSQL, MySQL, SQL Server, SQLite, DuckDB, Oracle, ClickHouse, Trino, Snowflake, BigQuery and others) into the connected database's dialect, for example `TOP 10` into `LIMIT 10` and `ISNULL` into `COALESCE`. It uses [polyglot-sql](https://github.com/tobilg/polyglot). The result is usually right but not always, so read it before running it. `u` undoes it.
 - **History:** `space f r` shows every query that ran, per connection, with starred ones first.
 - **Saved queries:** `ctrl+s` saves the query and `space f s` lists your saved queries.
 - **External editor:** `space o` opens the query in `$VISUAL`, `$EDITOR` or nvim.
@@ -202,6 +203,7 @@ Press `space` in any pane outside insert mode to see the menu.
 | `space d r` / `space d i` | Refresh the explorer / import a file |
 | `space c r` / `space c s` / `space c f` | Run / run the statement / format |
 | `space c t` | Run as one transaction |
+| `space c d` | Translate the query from another dialect |
 | `space c w` / `space c x` | Save the query / cancel the query |
 | `space x …` | Export the results |
 | `space e` / `space w m` | Toggle the explorer / maximize the pane |

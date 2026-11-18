@@ -104,6 +104,10 @@ impl Db for MySql {
         Dialect::MySql
     }
 
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("mysql")
+    }
+
     /// MySQL's referential_constraints names every primary key PRIMARY, so read the reference off key_column_usage.
     fn foreign_keys_sql(&self) -> &'static str {
         "SELECT constraint_name, table_schema, table_name, column_name, referenced_table_schema, referenced_table_name, \

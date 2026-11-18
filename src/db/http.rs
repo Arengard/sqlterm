@@ -165,6 +165,10 @@ fn clickhouse_type(t: &str) -> String {
 }
 
 impl Db for ClickHouse {
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("clickhouse")
+    }
+
     fn primary_key_sql(&self, _schema: &str, _table: &str, _cols: &[(String, String)]) -> Result<String> {
         bail!("ClickHouse can't change a table's primary key (it is the sort order, set when the table is created)")
     }
@@ -285,6 +289,10 @@ impl Trino {
 }
 
 impl Db for Trino {
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("trino")
+    }
+
     fn primary_key_sql(&self, _schema: &str, _table: &str, _cols: &[(String, String)]) -> Result<String> {
         bail!("Trino has no primary keys")
     }
@@ -361,6 +369,10 @@ impl<R: Remote> Db for RemoteSqlite<R> {
 
     fn foreign_keys_sql(&self) -> &'static str {
         super::sqlite::FOREIGN_KEYS
+    }
+
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("sqlite")
     }
 
     fn primary_key_sql(&self, _schema: &str, _table: &str, _cols: &[(String, String)]) -> Result<String> {
@@ -676,6 +688,10 @@ impl Databricks {
 }
 
 impl Db for Databricks {
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("databricks")
+    }
+
     fn query(&mut self, sql: &str) -> Result<Table> {
         let mut body = self.body.clone();
         body["statement"] = sql.into();
@@ -821,6 +837,10 @@ fn bq_cell(v: &Value, ty: &str) -> String {
 }
 
 impl Db for BigQuery {
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("bigquery")
+    }
+
     fn query(&mut self, sql: &str) -> Result<Table> {
         let mut body = json!({"query": sql, "useLegacySql": false, "location": self.location, "timeoutMs": 2000});
         if let Some(d) = &self.dataset {
@@ -986,6 +1006,10 @@ fn snowflake_cell(v: &Value, ty: &str) -> String {
 }
 
 impl Db for Snowflake {
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("snowflake")
+    }
+
     fn query(&mut self, sql: &str) -> Result<Table> {
         let mut body = self.context.clone();
         body["statement"] = sql.into();
