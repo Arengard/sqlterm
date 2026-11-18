@@ -131,6 +131,8 @@ async fn authenticate(s: &mut client::Handle<Client>, user: &str, o: &SshOpts) -
     if let Some(key) = &o.key {
         return try_file(s, &expand_home(key), true).await;
     }
+    // shortcut: the agent is reached through SSH_AUTH_SOCK, so Windows (Pageant, OpenSSH pipe) skips it; add connect_named_pipe if Windows users need it.
+    #[cfg(unix)]
     if let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await {
         for id in agent.request_identities().await.unwrap_or_default() {
             if let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = id
