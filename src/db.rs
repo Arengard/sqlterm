@@ -481,12 +481,38 @@ pub trait Db: Send {
     }
 }
 
-/// Splits SQL on `;`, ignoring ones inside quotes and comments. Returns (char offset, statement) pairs.
+/// Splits SQL on `;`, ignoring ones inside quotes, comments, `$$` bodies and BEGIN ... END or CASE ... END blocks
+/// (triggers, procedures). A line holding only `GO` ends a statement too, as in SQL Server scripts.
+/// Returns (char offset, statement) pairs.
 pub fn split_statements(sql: &str) -> Vec<(usize, String)> {
     let chars: Vec<char> = sql.chars().collect();
-    let (mut out, mut start, mut i) = (vec![], 0, 0);
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    // The word at `i` and where it ends.
+    let word_at = |i: usize| {
+        let end = (i..chars.len()).find(|&j| !(chars[j].is_alphanumeric() || chars[j] == '_')).unwrap_or(chars.len());
+        (chars[i..end].iter().collect::<String>().to_ascii_uppercase(), end)
+    };
+    let next_word = |mut i: usize| {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i < chars.len() && chars[i].is_alphabetic() { word_at(i).0 } else { chars.get(i).map_or(String::new(), |c| c.to_string()) }
+    };
+    let (mut out, mut start, mut i, mut depth) = (vec![], 0, 0, 0usize);
     while i < chars.len() {
+        let line_start = i == 0 || chars[i - 1] == '\n';
         match chars[i] {
+            _ if line_start && {
+                let end = (i..chars.len()).find(|&j| chars[j] == '\n').unwrap_or(chars.len());
+                chars[i..end].iter().collect::<String>().trim().eq_ignore_ascii_case("go")
+            } =>
+            {
+                out.push((start, chars[start..i].iter().collect()));
+                i = (i..chars.len()).find(|&j| chars[j] == '\n').unwrap_or(chars.len());
+                start = i;
+                depth = 0;
+                continue;
+            }
             q @ ('\'' | '"' | '`') => {
                 i += 1;
                 while i < chars.len() && chars[i] != q {
@@ -497,6 +523,7 @@ pub fn split_statements(sql: &str) -> Vec<(usize, String)> {
                 while i < chars.len() && chars[i] != '\n' {
                     i += 1;
                 }
+                continue;
             }
             '/' if chars.get(i + 1) == Some(&'*') => {
                 i += 2;
@@ -505,7 +532,50 @@ pub fn split_statements(sql: &str) -> Vec<(usize, String)> {
                 }
                 i += 1;
             }
-            ';' => {
+            // $$ or $tag$ opens a dollar-quoted body (Postgres, DuckDB); $1 is a parameter.
+            '$' if i == 0 || !ident(chars[i - 1]) => {
+                let tag_end = (i + 1..chars.len()).find(|&j| !(chars[j].is_alphanumeric() || chars[j] == '_')).unwrap_or(chars.len());
+                if chars.get(tag_end) == Some(&'$') && !chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+                    let tag: String = chars[i..=tag_end].iter().collect();
+                    let body = chars[tag_end + 1..].iter().collect::<String>();
+                    i = match body.find(&tag) {
+                        Some(at) => tag_end + 1 + body[..at].chars().count() + tag.chars().count() - 1,
+                        None => chars.len(),
+                    };
+                }
+            }
+            c if c.is_alphabetic() && (i == 0 || !ident(chars[i - 1])) => {
+                let (word, end) = word_at(i);
+                match word.as_str() {
+                    // BEGIN alone (or BEGIN TRANSACTION ...) starts a transaction, not a block.
+                    "BEGIN"
+                        if !matches!(
+                            next_word(end).as_str(),
+                            "" | ";" | "TRAN" | "TRANSACTION" | "WORK" | "DISTRIBUTED" | "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE" | "ISOLATION" | "READ" | "NOT"
+                        ) =>
+                    {
+                        depth += 1
+                    }
+                    "CASE" => depth += 1,
+                    // END IF / END LOOP close blocks that didn't open one; END, END CASE and END TRY do.
+                    "END" if !matches!(next_word(end).as_str(), "IF" | "LOOP" | "WHILE" | "REPEAT" | "FOR") => {
+                        depth = depth.saturating_sub(1);
+                        if matches!(next_word(end).as_str(), "CASE" | "TRY" | "CATCH") {
+                            // Skip that word so END CASE doesn't open a new CASE.
+                            let mut j = end;
+                            while j < chars.len() && chars[j].is_whitespace() {
+                                j += 1;
+                            }
+                            i = word_at(j).1;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                i = end;
+                continue;
+            }
+            ';' if depth == 0 => {
                 out.push((start, chars[start..i].iter().collect()));
                 start = i + 1;
             }
@@ -1683,6 +1753,27 @@ mod tests {
         std::fs::write(p("junk.db"), b"hello world, not a db").unwrap();
         assert!(open(&p("junk.db")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn splits_procedural_sql() {
+        let split = |sql: &str| split_statements(sql).into_iter().map(|(_, s)| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+        let pg = "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql; SELECT f()";
+        assert_eq!(split(pg), ["CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql", "SELECT f()"]);
+        assert_eq!(split("DO $body$ BEGIN PERFORM 1; END $body$; select $1; select 2").len(), 3);
+        let trigger = "CREATE TRIGGER t AFTER INSERT ON a BEGIN UPDATE b SET n = n + 1; INSERT INTO c VALUES (1); END; SELECT 1";
+        assert_eq!(split(trigger).len(), 2);
+        let tsql = "CREATE PROCEDURE p AS BEGIN SELECT CASE WHEN 1 = 1 THEN 'a' END; BEGIN TRY SELECT 1/0; END TRY BEGIN CATCH SELECT 2; END CATCH END\nGO\nEXEC p\n  go  \nSELECT 3";
+        assert_eq!(split(tsql).len(), 3, "{:?}", split(tsql));
+        let mysql =
+            "CREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END IF; WHILE 0 DO SELECT 2; END WHILE; CASE 1 WHEN 1 THEN SELECT 3; END CASE; END; CALL p()";
+        assert_eq!(split(mysql).len(), 2, "{:?}", split(mysql));
+        // Transactions aren't blocks.
+        assert_eq!(split("BEGIN; INSERT INTO t VALUES (1); COMMIT").len(), 3);
+        assert_eq!(split("BEGIN TRANSACTION; UPDATE t SET x = 1; END").len(), 3);
+        assert_eq!(split("SELECT \"end\", 'begin' FROM t; SELECT 2").len(), 2);
+        // GO alone on a line always ends a statement, as in sqlcmd, even mid-statement.
+        assert_eq!(split("SELECT\ngo\nFROM t").len(), 2);
     }
 
     #[test]
