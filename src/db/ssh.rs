@@ -20,27 +20,16 @@ pub struct SshOpts {
 /// None if there's no `ssh=`.
 pub fn split(target: &str) -> Option<(String, SshOpts)> {
     let mut opts = SshOpts::default();
-    let mut take = |kv: &str| -> bool {
-        let Some((k, v)) = kv.split_once('=') else { return true };
-        let v = percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned();
-        match k.to_ascii_lowercase().as_str() {
+    let out = super::split_params(target, |k, v| {
+        match k {
             "ssh" => opts.dest = v,
             "ssh_password" => opts.password = Some(v),
             "ssh_key" => opts.key = Some(v),
             "ssh_key_passphrase" => opts.passphrase = Some(v),
-            _ => return true,
+            _ => return false,
         }
-        false
-    };
-    let (base, query) = target.split_once('?').map_or((target, None), |(b, q)| (b, Some(q)));
-    let base: Vec<&str> = base.split(';').enumerate().filter(|&(i, seg)| i == 0 || take(seg)).map(|(_, s)| s).collect();
-    let mut out = base.join(";");
-    if let Some(q) = query {
-        let kept: Vec<&str> = q.split('&').filter(|kv| take(kv)).collect();
-        if !kept.is_empty() {
-            out = format!("{out}?{}", kept.join("&"));
-        }
-    }
+        true
+    });
     (!opts.dest.is_empty()).then_some((out, opts))
 }
 

@@ -658,6 +658,61 @@ pub fn open(target: &str) -> Result<Box<dyn Db>> {
     Ok(open_with_notes(target)?.0)
 }
 
+/// Takes the parameters `take` claims (it gets the lowercase key and the percent-decoded value, and returns true)
+/// out of a URL (`?k=v&...`) or connection string (`;k=v;`), and returns what's left.
+pub fn split_params(target: &str, mut take: impl FnMut(&str, String) -> bool) -> String {
+    let mut keep = |kv: &str| match kv.split_once('=') {
+        Some((k, v)) => !take(&k.to_ascii_lowercase(), percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned()),
+        None => true,
+    };
+    let (base, query) = target.split_once('?').map_or((target, None), |(b, q)| (b, Some(q)));
+    let base: Vec<&str> = base.split(';').enumerate().filter(|&(i, seg)| i == 0 || keep(seg)).map(|(_, s)| s).collect();
+    let mut out = base.join(";");
+    if let Some(q) = query {
+        let kept: Vec<&str> = q.split('&').filter(|kv| keep(kv)).collect();
+        if !kept.is_empty() {
+            out = format!("{out}?{}", kept.join("&"));
+        }
+    }
+    out
+}
+
+/// Runs the URL's `password_command` (`op read op://vault/db/password`, `pass show db`) and puts its output
+/// in as the password, like sqlit's --password-command. None without one.
+fn fill_password_command(target: &str) -> Result<Option<String>> {
+    let mut cmd = None;
+    let url = split_params(target, |k, v| {
+        let found = k == "password_command";
+        if found {
+            cmd = Some(v);
+        }
+        found
+    });
+    let Some(cmd) = cmd else { return Ok(None) };
+    let shell = if cfg!(windows) { ["cmd", "/C"] } else { ["sh", "-c"] };
+    let out = std::process::Command::new(shell[0]).args([shell[1], &cmd]).output().with_context(|| format!("password_command {cmd:?}"))?;
+    if !out.status.success() {
+        bail!("password_command {cmd:?} failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let password = String::from_utf8(out.stdout).context("password_command printed something that isn't text")?;
+    Ok(Some(with_password(&url, password.trim_end_matches(['\r', '\n']))?))
+}
+
+/// The URL with `password` in its user info, or as `password=` in a SQL Server connection string.
+fn with_password(url: &str, password: &str) -> Result<String> {
+    if url.starts_with("sqlserver://") || url.starts_with("mssql://") {
+        let url = split_params(url, |k, _| matches!(k, "password" | "pwd"));
+        let password = if password.contains([';', '{', '}']) { format!("{{{}}}", password.replace('}', "}}")) } else { password.to_string() };
+        return Ok(format!("{};password={password}", url.trim_end_matches(';')));
+    }
+    let Some((scheme, rest)) = url.split_once("://") else { bail!("password_command needs a URL such as postgres://user@host/db") };
+    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let Some(at) = rest[..auth_end].rfind('@') else { bail!("password_command needs a user in the URL, such as postgres://user@host/db") };
+    let user = rest[..at].split(':').next().unwrap_or_default();
+    let password = percent_encoding::utf8_percent_encode(password, percent_encoding::NON_ALPHANUMERIC);
+    Ok(format!("{scheme}://{user}:{password}{}", &rest[at..]))
+}
+
 /// `[user[:pass]@]host[:port]/database` without a scheme, as a `postgres://` URL.
 fn bare_postgres(target: &str) -> Option<String> {
     let (authority, db) = target.rsplit_once('/')?;
@@ -676,6 +731,9 @@ fn bare_postgres(target: &str) -> Option<String> {
 /// a bare file path recognised by extension, or a data file (local or URL) loaded as a view.
 /// Also returns a message for each `~/.duckdbrc` statement that failed on a DuckDB connection.
 pub fn open_with_notes(target: &str) -> Result<(Box<dyn Db>, Vec<String>)> {
+    if let Some(target) = fill_password_command(target)? {
+        return open_with_notes(&target);
+    }
     if let Some((target, opts)) = ssh::split(target) {
         let (tunnel, local, mut notes) = ssh::open(&target, &opts)?;
         let (db, more) = open_with_notes(&local)?;
@@ -1854,6 +1912,27 @@ mod tests {
         assert_eq!(lite.ddl_sql(&cases[0].0).unwrap(), cases[0].1);
         assert!(lite.ddl_sql(&cases[6].0).is_err(), "SQLite can't change a column's type");
         assert!(lite.ddl_sql(&cases[7].0).is_err(), "SQLite can't rename a view");
+    }
+
+    #[test]
+    fn password_command_fills_the_password() {
+        let fill = |url: &str| fill_password_command(url).unwrap();
+        assert_eq!(fill("postgres://me@db/app"), None);
+        assert_eq!(
+            fill("postgres://me@db:5432/app?sslmode=require&password_command=printf%20'p%40ss%2Fw'").as_deref(),
+            Some("postgres://me:p%40ss%2Fw@db:5432/app?sslmode=require")
+        );
+        // A spaced command written as is, and a password replacing one in the URL.
+        assert_eq!(fill("mysql://me:old@db/app?password_command=echo s3cret").as_deref(), Some("mysql://me:s3cret@db/app"));
+        // In a connection string `;` ends the command, so it can't contain one.
+        assert_eq!(
+            fill("sqlserver://h:1433;user=sa;password=old;password_command=echo pw;databaseName=m").as_deref(),
+            Some("sqlserver://h:1433;user=sa;databaseName=m;password=pw")
+        );
+        assert_eq!(with_password("sqlserver://h;user=sa", "a;b}").unwrap(), "sqlserver://h;user=sa;password={a;b}}}");
+        assert!(fill_password_command("postgres://db/app?password_command=echo x").is_err(), "no user");
+        let err = fill_password_command("postgres://me@db/app?password_command=echo nope >%262; exit 3").unwrap_err().to_string();
+        assert!(err.contains("exit status: 3") && err.ends_with("nope"), "{err}");
     }
 
     #[test]

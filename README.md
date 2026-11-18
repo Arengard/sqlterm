@@ -110,6 +110,7 @@ DuckDB connections run `~/.duckdbrc` first, the same way the `duckdb` CLI does, 
 - **Docker:** the picker lists running Postgres, MySQL, MariaDB, SQL Server, CockroachDB, ClickHouse, Trino, libSQL and SurrealDB containers. It reads the user and password from each container's environment, so you only press enter.
 - **Cloud:** databases that your signed-in `az`, `aws` and `gcloud` CLIs can see also show up: Azure SQL and flexible servers, AWS RDS and Redshift, and GCP Cloud SQL.
 - **SSH tunnels:** add `?ssh=user@jumphost:22` to any network URL, with `ssh_password=…` or `ssh_key=~/.ssh/key`. Without either, sqlterm tries your SSH agent and then your `~/.ssh` keys. The jump host's key is checked against `~/.ssh/known_hosts`.
+- **Password managers:** add `password_command=` to the URL and sqlterm runs that command each time it connects, using its output as the password. For example, `postgres://me@db/app?password_command=op read op://Work/db/password`. The URL needs a user. Write `&` inside the command as `%26`. In `sqlserver://` strings, use `;password_command=…;` and leave `;` out of the command.
 - **Passwords:** passwords and tokens go to the OS keyring (Keychain, Credential Manager or Secret Service). `connections.json` stores `<keyring>` in their place.
 - **In the explorer:** `e` edits a connection, `D` duplicates it, `d` deletes it and `x` disconnects.
 
@@ -171,6 +172,8 @@ DuckDB connections run `~/.duckdbrc` first, the same way the `duckdb` CLI does, 
 sqlterm                          open the TUI with your saved connections
 sqlterm <name|url|file>          open the TUI connected to a saved connection, URL or file
 sqlterm <name|url|file> -e SQL   run SQL, print the result and exit
+sqlterm <name|url|file> -f FILE  run a SQL file, print the last result and exit
+    --format table|csv|json|markdown   how -e and -f print (default table)
 sqlterm add <name> <url|file>    save a connection
 sqlterm rm <name>                delete a saved connection
 sqlterm list                     list saved connections
@@ -179,7 +182,11 @@ sqlterm list                     list saved connections
 ```sh
 sqlterm prod -e "select count(*) from orders"
 sqlterm sales.parquet -e "select region, sum(amount) from sales group by 1"
+sqlterm prod -f report.sql --format csv > report.csv
+sqlterm prod -e "select * from users limit 10" --format json | jq '.[].email'
 ```
+
+When a script fails, sqlterm prints which statement failed and exits with status 1.
 
 ## Keys
 

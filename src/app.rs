@@ -768,6 +768,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 "Tunnel any network URL through SSH. Add ssh_password=, or ssh_key=~/.ssh/key (and ssh_key_passphrase=); otherwise the SSH agent and ~/.ssh keys are tried. In sqlserver:// strings write ;ssh=...; instead.",
             ),
             H::Key("passwords", "Saved passwords and tokens go to the OS keyring (Keychain on macOS); connections.json keeps <keyring> in their place."),
+            H::Key(
+                "...?password_command=op read op://vault/db/password",
+                "Get the password from a command instead, such as 1Password's op or pass, each time you connect. The URL needs a user. Write & in the command as %26; in sqlserver:// strings write ;password_command=...; and leave out ;.",
+            ),
             H::Key("localhost:5432/postgres", "host:port/db without a scheme is PostgreSQL too. The user defaults to your OS user."),
             H::Key("sqlserver://host:1433;user=sa;password=...;databaseName=master;trustServerCertificate=true", "SQL Server. mssql:// works too."),
             H::Key(
@@ -819,6 +823,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("sqlterm rm <name>", "Delete a saved connection."),
             H::Key("sqlterm list", "Print the saved connections."),
             H::Key("sqlterm <target> -e \"SQL\"", "Run SQL, print the result as a table, and exit."),
+            H::Key("sqlterm <target> -f file.sql", "Run a SQL file and print the last statement's result."),
+            H::Key("--format csv|json|markdown", "With -e or -f: print CSV, a JSON array or a Markdown table instead of the table."),
             H::Blank,
             H::Text(
                 "Connections are saved in connections.json in the sqlterm config folder. On macOS that is ~/Library/Application Support/sqlterm/. On Linux it is ~/.config/sqlterm/. Passwords and tokens in URLs go to the OS keyring (Keychain on macOS, Credential Manager on Windows, Secret Service on Linux) and the file keeps <keyring> in their place. Without a keyring they stay in the file, which only your user can read.",
@@ -1212,6 +1218,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("sqlterm", "Start with your saved connections."),
             H::Key("sqlterm <name|url|file>", "Start connected to a saved connection, URL or file."),
             H::Key("sqlterm <target> -e \"SQL\"", "Run SQL, print the result and exit."),
+            H::Key("sqlterm <target> -f file.sql", "Run a SQL file, print the last result and exit. --format csv|json|markdown changes the output."),
             H::Key("sqlterm add <name> <url>", "Save a connection."),
             H::Key("sqlterm rm <name>", "Delete a saved connection."),
             H::Key("sqlterm list", "Print the saved connections."),
@@ -3459,38 +3466,7 @@ impl App {
     /// The visible (filtered, sorted) rows as CSV (c), JSON (j) or Markdown (m).
     fn export_text(&self, fmt: char) -> Option<String> {
         let t = self.table();
-        let rows = || self.res_rows.iter().map(|&i| &t.rows[i]);
-        Some(match fmt {
-            'c' => {
-                let field = |v: &String| if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.clone() };
-                std::iter::once(&t.headers).chain(rows()).map(|r| r.iter().map(field).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join("\n") + "\n"
-            }
-            'j' => {
-                let objs: Vec<serde_json::Value> = rows()
-                    .map(|r| {
-                        let m = t.headers.iter().zip(r).map(|(h, v)| {
-                            let v = match v.as_str() {
-                                "NULL" => serde_json::Value::Null,
-                                v => v
-                                    .parse::<f64>()
-                                    .ok()
-                                    .and_then(serde_json::Number::from_f64)
-                                    .map_or(serde_json::Value::String(v.into()), serde_json::Value::Number),
-                            };
-                            (h.clone(), v)
-                        });
-                        serde_json::Value::Object(m.collect())
-                    })
-                    .collect();
-                serde_json::to_string_pretty(&objs).ok()?
-            }
-            'm' => {
-                let line = |r: &Vec<String>| format!("| {} |", r.iter().map(|v| v.replace('|', "\\|").replace('\n', " ")).collect::<Vec<_>>().join(" | "));
-                let sep = format!("|{}|", vec!["---"; t.headers.len()].join("|"));
-                std::iter::once(line(&t.headers)).chain([sep]).chain(rows().map(line)).collect::<Vec<_>>().join("\n") + "\n"
-            }
-            _ => return None,
-        })
+        table_text(&t.headers, self.res_rows.iter().map(|&i| &t.rows[i]), fmt)
     }
 
     /// Asks where to export the results in the format with menu key `key`.
@@ -5181,6 +5157,40 @@ fn tab_label(i: usize, sql: &str) -> String {
     let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     let sql = if sql.chars().count() > 24 { sql.chars().take(23).collect::<String>() + "…" } else { sql };
     format!(" {} {sql} ", i + 1)
+}
+
+/// Rows as CSV (c), a JSON array (j) or a Markdown table (m), with `headers` first.
+pub fn table_text<'a>(headers: &'a [String], rows: impl Iterator<Item = &'a Vec<String>>, fmt: char) -> Option<String> {
+    Some(match fmt {
+        'c' => {
+            let field = |v: &String| if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.clone() };
+            std::iter::once(headers).chain(rows.map(Vec::as_slice)).map(|r| r.iter().map(field).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join("\n")
+                + "\n"
+        }
+        'j' => {
+            let objs: Vec<serde_json::Value> = rows
+                .map(|r| {
+                    let m = headers.iter().zip(r).map(|(h, v)| {
+                        let v = match v.as_str() {
+                            "NULL" => serde_json::Value::Null,
+                            v => (v.parse::<i64>().ok().map(serde_json::Number::from))
+                                .or_else(|| v.parse::<f64>().ok().and_then(serde_json::Number::from_f64))
+                                .map_or(serde_json::Value::String(v.into()), serde_json::Value::Number),
+                        };
+                        (h.clone(), v)
+                    });
+                    serde_json::Value::Object(m.collect())
+                })
+                .collect();
+            serde_json::to_string_pretty(&objs).ok()?
+        }
+        'm' => {
+            let line = |r: &[String]| format!("| {} |", r.iter().map(|v| v.replace('|', "\\|").replace('\n', " ")).collect::<Vec<_>>().join(" | "));
+            let sep = format!("|{}|", vec!["---"; headers.len()].join("|"));
+            std::iter::once(line(headers)).chain([sep]).chain(rows.map(|r| line(r))).collect::<Vec<_>>().join("\n") + "\n"
+        }
+        _ => return None,
+    })
 }
 
 /// (schema, table, column) of one key column: the side the rows are on, then the other side.

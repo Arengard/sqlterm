@@ -15,6 +15,8 @@ usage:
   sqlterm                         open the TUI with your saved connections
   sqlterm <name|url|file>         open the TUI connected to a saved connection, URL or file
   sqlterm <name|url|file> -e SQL  run SQL, print the result and exit
+  sqlterm <name|url|file> -f FILE run a SQL file, print the last result and exit
+      --format table|csv|json|markdown   how -e and -f print (default table)
   sqlterm add <name> <url|file>   save a connection
   sqlterm rm <name>               delete a saved connection
   sqlterm list                    list saved connections
@@ -28,6 +30,7 @@ targets:
   sqlserver://host:1433;user=sa;password=...;databaseName=master;trustServerCertificate=true
   md:db  clickhouse://  trino://  presto://  libsql://  d1://  surrealdb://  databricks://  bigquery://  snowflake://
   ...?ssh=user@jumphost[:port]&ssh_password=...|ssh_key=path   tunnel any network URL through SSH
+  ...?password_command=op read op://vault/db/password   get the password from a command (write & as %26)
   sales.parquet  .csv .tsv .json .ndjson .jsonl (also .gz, local or URL)
                                  a data file, opened as a view in in-memory DuckDB
 
@@ -168,21 +171,54 @@ fn main() -> Result<()> {
             }
             save(&conns)
         }
-        [target, "-e", sql] => {
-            let url = conns.get(*target).map_or(target.to_string(), |u| secrets::load(target, u));
-            let (mut db, notes) = db::open_with_notes(&url)?;
-            for note in notes {
-                eprintln!("{note}");
-            }
-            print!("{}", format_table(&db.query(sql)?));
-            Ok(())
-        }
+        [target, opts @ ..] if opts.first().is_some_and(|o| o.starts_with('-')) => run_cli(&conns, target, opts),
         [target] => {
             let url = conns.get(*target).cloned().unwrap_or(target.to_string());
             app::run(conns.into_iter().collect(), Some((target.to_string(), url)))
         }
         _ => bail!("{USAGE}"),
     }
+}
+
+/// `sqlterm <target> -e SQL | -f FILE [--format ...]`: runs the SQL and prints the last statement's result.
+fn run_cli(conns: &Connections, target: &str, opts: &[&str]) -> Result<()> {
+    let (mut sql, mut format) = (None, "table");
+    let mut it = opts.iter();
+    while let Some(opt) = it.next() {
+        let mut value = || it.next().copied().with_context(|| format!("{opt} needs a value\n\n{USAGE}"));
+        match *opt {
+            "-e" => sql = Some(value()?.to_string()),
+            "-f" => {
+                let path = value()?;
+                sql = Some(std::fs::read_to_string(path).with_context(|| format!("can't read {path}"))?);
+            }
+            "--format" => format = value()?,
+            _ => bail!("unknown option {opt}\n\n{USAGE}"),
+        }
+    }
+    let Some(sql) = sql else { bail!("give the SQL with -e or a file with -f\n\n{USAGE}") };
+    let fmt = match format {
+        "table" => None,
+        "csv" => Some('c'),
+        "json" => Some('j'),
+        "markdown" | "md" => Some('m'),
+        f => bail!("unknown format {f:?}: use table, csv, json or markdown"),
+    };
+    let url = conns.get(target).map_or(target.to_string(), |u| secrets::load(target, u));
+    let (mut db, notes) = db::open_with_notes(&url)?;
+    for note in notes {
+        eprintln!("{note}");
+    }
+    let (tables, err) = db::run_script(&mut *db, &sql);
+    if let Some(e) = err {
+        return Err(if tables.is_empty() { e } else { e.context(format!("statement {} failed", tables.len() + 1)) });
+    }
+    let Some((_, t)) = tables.last() else { return Ok(()) };
+    match fmt {
+        None => print!("{}", format_table(t)),
+        Some(c) => println!("{}", app::table_text(&t.headers, t.rows.iter(), c).unwrap_or_default().trim_end()),
+    }
+    Ok(())
 }
 
 fn format_table(t: &db::Table) -> String {
