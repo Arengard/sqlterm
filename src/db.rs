@@ -250,6 +250,29 @@ pub struct Object {
     pub name: String,
 }
 
+/// One column of a foreign key: `schema.table.column` references `ref_schema.ref_table.ref_column`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignKey {
+    /// Columns of a composite key share it, within one table.
+    pub name: String,
+    pub schema: String,
+    pub table: String,
+    pub column: String,
+    pub ref_schema: String,
+    pub ref_table: String,
+    /// Empty when SQLite leaves it implicit: the referenced table's primary key.
+    pub ref_column: String,
+}
+
+/// Every foreign key column through information_schema (Postgres, SQL Server and others).
+const FOREIGN_KEYS: &str = "SELECT rc.constraint_name, kcu.table_schema, kcu.table_name, kcu.column_name, \
+     ref.table_schema, ref.table_name, ref.column_name \
+     FROM information_schema.referential_constraints rc \
+     JOIN information_schema.key_column_usage kcu ON kcu.constraint_schema = rc.constraint_schema AND kcu.constraint_name = rc.constraint_name \
+     JOIN information_schema.key_column_usage ref ON ref.constraint_schema = rc.unique_constraint_schema \
+     AND ref.constraint_name = rc.unique_constraint_name AND ref.ordinal_position = kcu.position_in_unique_constraint \
+     ORDER BY 2, 3, 1, kcu.ordinal_position";
+
 const SYSTEM_SCHEMAS: &str = "('information_schema', 'pg_catalog', 'sys')";
 
 /// The information_schema queries shared by Postgres and SQL Server.
@@ -404,6 +427,46 @@ pub trait Db: Send {
         true
     }
 
+    /// A query for every foreign key column, as (name, schema, table, column, ref schema, ref table, ref column) rows.
+    fn foreign_keys_sql(&self) -> &'static str {
+        FOREIGN_KEYS
+    }
+
+    fn foreign_keys(&mut self) -> Result<Vec<ForeignKey>> {
+        if !self.has_foreign_keys() {
+            bail!("this database has no foreign keys");
+        }
+        let t = self.query(self.foreign_keys_sql())?;
+        let mut keys: Vec<ForeignKey> = t
+            .rows
+            .into_iter()
+            .map(|r| {
+                let mut r = r.into_iter().map(|v| if v == "NULL" { String::new() } else { v });
+                let mut next = || r.next().unwrap_or_default();
+                ForeignKey { name: next(), schema: next(), table: next(), column: next(), ref_schema: next(), ref_table: next(), ref_column: next() }
+            })
+            .collect();
+        // SQLite's `REFERENCES t` without columns means t's primary key, in key order.
+        let mut i = 0;
+        while i < keys.len() {
+            let n = keys[i..].iter().take_while(|k| k.name == keys[i].name && k.table == keys[i].table).count();
+            if keys[i].ref_column.is_empty() {
+                let (schema, table) = (keys[i].ref_schema.clone(), keys[i].ref_table.clone());
+                let pk = self.primary_key(&schema, &table).unwrap_or_default();
+                for (k, col) in keys[i..i + n].iter_mut().zip(pk) {
+                    k.ref_column = col;
+                }
+            }
+            i += n;
+        }
+        Ok(keys)
+    }
+
+    /// Whether BEGIN ... COMMIT holds across queries, so a script can run as one transaction.
+    fn transactions(&self) -> bool {
+        false
+    }
+
     /// Primary-key column names, in key order (empty if none or unknown).
     fn primary_key(&mut self, schema: &str, table: &str) -> Result<Vec<String>> {
         let t = self.query(&format!(
@@ -466,6 +529,25 @@ pub fn run_script(db: &mut dyn Db, sql: &str) -> (Vec<(String, Table)>, Option<a
         }
     }
     (out, None)
+}
+
+/// Runs the script as one transaction: it all commits, or the first failure rolls it all back.
+pub fn run_script_atomic(db: &mut dyn Db, sql: &str) -> (Vec<(String, Table)>, Option<anyhow::Error>) {
+    let begin = match db.dialect() {
+        Dialect::SqlServer => "BEGIN TRANSACTION",
+        Dialect::MySql => "START TRANSACTION",
+        _ => "BEGIN",
+    };
+    if let Err(e) = db.query(begin) {
+        return (vec![], Some(e));
+    }
+    let (tables, err) = run_script(db, sql);
+    if let Some(e) = err {
+        _ = db.query("ROLLBACK");
+        return (tables, Some(e));
+    }
+    let err = db.query("COMMIT").err();
+    (tables, err)
 }
 
 /// True when `s` holds nothing but whitespace and comments.
@@ -747,6 +829,16 @@ impl Db for duckdb::Connection {
         bail!("DuckDB can't add a foreign key to an existing table; set References when creating the table")
     }
 
+    fn foreign_keys_sql(&self) -> &'static str {
+        "SELECT constraint_name, schema_name, table_name, unnest(constraint_column_names), schema_name, referenced_table, \
+         unnest(referenced_column_names) FROM duckdb_constraints() \
+         WHERE constraint_type = 'FOREIGN KEY' AND database_name = current_database()"
+    }
+
+    fn transactions(&self) -> bool {
+        true
+    }
+
     fn column_types(&self) -> &'static [&'static str] {
         &[
             "INTEGER",
@@ -919,6 +1011,14 @@ impl Db for rusqlite::Connection {
     fn primary_key(&mut self, _schema: &str, table: &str) -> Result<Vec<String>> {
         sqlite::primary_key(self, table)
     }
+
+    fn foreign_keys_sql(&self) -> &'static str {
+        sqlite::FOREIGN_KEYS
+    }
+
+    fn transactions(&self) -> bool {
+        true
+    }
 }
 
 fn fmt_sqlite(v: rusqlite::types::ValueRef) -> String {
@@ -933,8 +1033,11 @@ fn fmt_sqlite(v: rusqlite::types::ValueRef) -> String {
 }
 
 /// SQLite's catalog, shared by local SQLite and the remote ones (Turso, D1).
-mod sqlite {
+pub(crate) mod sqlite {
     use super::*;
+
+    pub const FOREIGN_KEYS: &str = "SELECT m.name || '#' || p.id, 'main', m.name, p.\"from\", 'main', p.\"table\", p.\"to\" \
+         FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) p WHERE m.type = 'table' ORDER BY m.name, p.id, p.seq";
 
     pub fn object_queries() -> Vec<String> {
         vec!["SELECT type, 'main', name FROM sqlite_master WHERE type IN ('table', 'view', 'index', 'trigger') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY 3".into()]
@@ -996,6 +1099,10 @@ fn pg_sslmode(url: &str) -> (String, Option<bool>) {
 impl Db for Pg {
     fn dialect(&self) -> Dialect {
         Dialect::Postgres
+    }
+
+    fn transactions(&self) -> bool {
+        true
     }
 
     /// COPY FROM STDIN in text format: one statement, no SQL to parse per row.
@@ -1197,6 +1304,20 @@ impl Db for Mssql {
 
     fn dialect(&self) -> Dialect {
         Dialect::SqlServer
+    }
+
+    /// SQL Server's information_schema lacks position_in_unique_constraint.
+    fn foreign_keys_sql(&self) -> &'static str {
+        "SELECT fk.name, OBJECT_SCHEMA_NAME(fk.parent_object_id), OBJECT_NAME(fk.parent_object_id), pc.name, \
+         OBJECT_SCHEMA_NAME(fk.referenced_object_id), OBJECT_NAME(fk.referenced_object_id), rc.name \
+         FROM sys.foreign_keys fk JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
+         JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
+         JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id \
+         ORDER BY 2, 3, 1, fkc.constraint_column_id"
+    }
+
+    fn transactions(&self) -> bool {
+        true
     }
 
     fn column_types(&self) -> &'static [&'static str] {
@@ -1733,6 +1854,75 @@ mod tests {
         assert_eq!(lite.ddl_sql(&cases[0].0).unwrap(), cases[0].1);
         assert!(lite.ddl_sql(&cases[6].0).is_err(), "SQLite can't change a column's type");
         assert!(lite.ddl_sql(&cases[7].0).is_err(), "SQLite can't rename a view");
+    }
+
+    #[test]
+    fn reads_foreign_keys() {
+        for url in ["duckdb://", "sqlite://"] {
+            foreign_keys_roundtrip(url);
+        }
+    }
+
+    /// Needs servers: `SQLTERM_FK_URLS="postgres://... mysql://..." cargo test servers_read_foreign_keys -- --ignored`.
+    /// Also runs a script as a transaction on each.
+    #[test]
+    #[ignore]
+    fn servers_read_foreign_keys() {
+        for url in std::env::var("SQLTERM_FK_URLS").unwrap().split_whitespace() {
+            let mut db = open(url).unwrap();
+            for t in ["c", "p"] {
+                _ = db.query(&format!("DROP TABLE {t}"));
+            }
+            foreign_keys_roundtrip(url);
+            for t in ["c", "p"] {
+                db.query(&format!("DROP TABLE {t}")).unwrap();
+            }
+            atomic_roundtrip(url);
+            db.query("DROP TABLE t").unwrap();
+        }
+    }
+
+    fn foreign_keys_roundtrip(url: &str) {
+        {
+            let mut db = open(url).unwrap();
+            db.query("CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, UNIQUE (a, b))").unwrap();
+            // SQLite's bare REFERENCES p means p's primary key.
+            // MySQL ignores REFERENCES on a column, so the key is a table constraint.
+            let implicit = if url == "sqlite://" { "REFERENCES p" } else { "REFERENCES p (id)" };
+            db.query(&format!(
+                "CREATE TABLE c (id INTEGER, pid INTEGER, x INTEGER, y INTEGER, FOREIGN KEY (pid) {implicit}, FOREIGN KEY (x, y) REFERENCES p (a, b))"
+            ))
+            .unwrap();
+            let mut keys: Vec<(String, String, String)> =
+                db.foreign_keys().unwrap().into_iter().map(|k| (k.table + "." + &k.column, k.ref_table + "." + &k.ref_column, k.name)).collect();
+            keys.sort();
+            let refs: Vec<_> = keys.iter().map(|(c, r, _)| (c.as_str(), r.as_str())).collect();
+            assert_eq!(refs, [("c.pid", "p.id"), ("c.x", "p.a"), ("c.y", "p.b")], "{url}");
+            assert_eq!(keys[1].2, keys[2].2, "{url}: the composite key's columns share a name");
+            assert_ne!(keys[0].2, keys[1].2, "{url}");
+        }
+    }
+
+    #[test]
+    fn atomic_scripts_roll_back_on_failure() {
+        for url in ["duckdb://", "sqlite://"] {
+            atomic_roundtrip(url);
+        }
+    }
+
+    fn atomic_roundtrip(url: &str) {
+        {
+            let mut db = open(url).unwrap();
+            assert!(db.transactions(), "{url}");
+            _ = db.query("DROP TABLE t");
+            db.query("CREATE TABLE t (x INTEGER)").unwrap();
+            let (done, err) = run_script_atomic(&mut *db, "INSERT INTO t VALUES (1); INSERT INTO nope VALUES (2)");
+            assert!(err.is_some() && done.len() == 1, "{url}");
+            assert_eq!(db.query("SELECT count(*) FROM t").unwrap().rows, [["0"]], "{url}: the first insert is rolled back");
+            let (_, err) = run_script_atomic(&mut *db, "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)");
+            assert!(err.is_none(), "{url}");
+            assert_eq!(db.query("SELECT count(*) FROM t").unwrap().rows, [["2"]], "{url}");
+        }
     }
 
     /// Runs the explorer's DDL for real and checks the catalog follows.

@@ -359,6 +359,10 @@ impl<R: Remote> Db for RemoteSqlite<R> {
         Dialect::Sqlite
     }
 
+    fn foreign_keys_sql(&self) -> &'static str {
+        super::sqlite::FOREIGN_KEYS
+    }
+
     fn primary_key_sql(&self, _schema: &str, _table: &str, _cols: &[(String, String)]) -> Result<String> {
         bail!("SQLite can't add a primary key to an existing table; set it when creating the table")
     }

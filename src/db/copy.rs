@@ -172,7 +172,8 @@ pub fn copy_table(src: &mut dyn Db, schema: &str, table: &str, dst: &mut dyn Db)
     let insert = |dst: &mut dyn Db| -> Result<()> {
         // One transaction, so the server commits once; batches of up to 1000 rows (SQL Server's VALUES limit) or ~1 MB.
         let head = format!("INSERT INTO {target} ({}) VALUES ", names.join(", "));
-        dst.query(if d == Dialect::SqlServer { "BEGIN TRANSACTION" } else { "BEGIN" })?;
+        // ClickHouse and Trino have no transactions; there a failed copy is still undone by dropping the table.
+        let tx = dst.query(if d == Dialect::SqlServer { "BEGIN TRANSACTION" } else { "BEGIN" }).is_ok();
         let run = |dst: &mut dyn Db| -> Result<()> {
             let mut sql = head.clone();
             let mut n = 0;
@@ -196,9 +197,12 @@ pub fn copy_table(src: &mut dyn Db, schema: &str, table: &str, dst: &mut dyn Db)
             Ok(())
         };
         match run(dst) {
-            Ok(()) => dst.query("COMMIT").map(drop),
+            Ok(()) if tx => dst.query("COMMIT").map(drop),
+            Ok(()) => Ok(()),
             Err(e) => {
-                _ = dst.query("ROLLBACK");
+                if tx {
+                    _ = dst.query("ROLLBACK");
+                }
                 Err(e)
             }
         }

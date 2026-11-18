@@ -119,6 +119,7 @@ DuckDB connections run `~/.duckdbrc` first, the same way the `duckdb` CLI does, 
 - **Running queries:**
   - `enter` or `ctrl+enter` runs the whole editor.
   - `gs` runs the statement under the cursor.
+  - `gt` (or `space c t`) runs everything as one transaction: if a statement fails, the earlier ones are rolled back. This works on DuckDB, SQLite, PostgreSQL, MySQL, MariaDB and SQL Server.
   - In visual mode, `enter` runs the selection.
   - `esc` cancels a running query.
 - **Completion:** suggests tables, columns, keywords and functions as you type. `tab` accepts and `ctrl+j/k` moves through the list.
@@ -133,7 +134,8 @@ DuckDB connections run `~/.duckdbrc` first, the same way the `duckdb` CLI does, 
 
 - **Moving around:** move with `h j k l`, `w b`, `gg G` and `ctrl+d/u`. `f` jumps to a column by fuzzy name.
 - **Filter and sort:** `/` filters the rows. `s` sorts by the current column, and `S` removes the sort.
-- **Viewing cells:** `v` or `enter` shows a whole cell.
+- **Viewing cells:** `v` or `enter` shows a whole cell. JSON objects and arrays open as a tree: `l`/`h` unfold and fold a node, `z`/`Z` fold or unfold everything, and `t` switches to the plain text.
+- **Following foreign keys:** `o` selects the row the foreign key under the cursor points to. `O` does the reverse and selects the rows that point at this cell, with a list to pick from when several tables do. This works when the results come from one table, and with keys over several columns.
 - **Copying:** `yc` copies the cell, `yy` the row and `ya` every visible row. `yf c`, `yf j` and `yf m` copy as CSV, JSON or Markdown.
 - **Editing data:** `u` updates the cell, `d` deletes the row and `i` inserts a row. Each one generates the SQL and asks before running it.
 - **Several results:** with more than one statement, each result gets a tab. `H`/`L` switches between them.
@@ -190,6 +192,7 @@ Press `space` in any pane outside insert mode to see the menu.
 | `space d c` / `space d n` / `space d x` | Connect / new connection / disconnect |
 | `space d r` / `space d i` | Refresh the explorer / import a file |
 | `space c r` / `space c s` / `space c f` | Run / run the statement / format |
+| `space c t` | Run as one transaction |
 | `space c w` / `space c x` | Save the query / cancel the query |
 | `space x …` | Export the results |
 | `space e` / `space w m` | Toggle the explorer / maximize the pane |

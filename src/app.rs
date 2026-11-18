@@ -96,7 +96,15 @@ impl Pending {
             Pending::Group('f') => ("+find", &[("f", "Find object"), ("r", "Recent queries"), ("s", "Saved queries"), ("n", "New query"), ("c", "Connect…")]),
             Pending::Group('c') => (
                 "+code",
-                &[("f", "Format query"), ("r", "Run query"), ("s", "Run statement"), ("w", "Save query"), ("W", "Save query as"), ("x", "Cancel query")],
+                &[
+                    ("f", "Format query"),
+                    ("r", "Run query"),
+                    ("s", "Run statement"),
+                    ("t", "Run as transaction"),
+                    ("w", "Save query"),
+                    ("W", "Save query as"),
+                    ("x", "Cancel query"),
+                ],
             ),
             Pending::Group('d') => {
                 ("+database", &[("c", "Connect…"), ("n", "New connection"), ("x", "Disconnect"), ("r", "Refresh explorer"), ("i", "Import file…")])
@@ -204,6 +212,14 @@ enum Popup {
     Value {
         column: String,
         value: String,
+        /// JSON objects and arrays also show as a foldable tree.
+        tree: Option<JsonTree>,
+    },
+    /// Rows that reference the cell under the cursor (`O`), one (label, SELECT) per table and key.
+    Follow {
+        title: String,
+        choices: Vec<(String, String)>,
+        sel: usize,
     },
     /// Index into `HELP_SECTIONS`, and how far its page is scrolled.
     Help {
@@ -239,7 +255,8 @@ impl Popup {
             | Popup::Help { .. }
             | Popup::Themes { .. }
             | Popup::TableForm(_)
-            | Popup::MoveTo { .. } => None,
+            | Popup::MoveTo { .. }
+            | Popup::Follow { .. } => None,
         }
     }
 }
@@ -512,6 +529,8 @@ struct Running {
     started: Instant,
     sql: String,
     conn: usize,
+    /// Ran as one transaction (`gt`), so a failure rolled it all back.
+    atomic: bool,
 }
 
 /// One executed statement's output; a script yields one per statement, shown as tabs.
@@ -656,7 +675,9 @@ const HELP_SECTIONS: &[HelpSection] = &[
     HelpSection {
         title: "Getting started",
         lines: &[
-            H::Text("sqlterm is a terminal SQL client for DuckDB, SQLite, PostgreSQL, MySQL, SQL Server and a dozen more. It also opens data files such as Parquet and CSV."),
+            H::Text(
+                "sqlterm is a terminal SQL client for DuckDB, SQLite, PostgreSQL, MySQL, SQL Server and a dozen more. It also opens data files such as Parquet and CSV.",
+            ),
             H::Blank,
             H::Text(
                 "The screen has three panes. The explorer on the left lists your connections and the tables in the open database. The query editor is at the top right. Results are at the bottom right.",
@@ -888,6 +909,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Text("Run"),
             H::Key("enter", "Run the whole editor (normal mode)."),
             H::Key("ctrl+enter  alt+enter  F5", "Run the whole editor, from any mode."),
+            H::Key(
+                "gt  space c t",
+                "Run the editor (gt in visual mode: the selection) as one transaction. If a statement fails, everything before it is rolled back. DuckDB, SQLite, PostgreSQL, MySQL, MariaDB and SQL Server. MySQL commits DDL such as CREATE TABLE immediately, so that part can't be rolled back there.",
+            ),
             H::Key("gs  space c s", "Run only the statement under the cursor."),
             H::Key("gr  space c r", "Run the whole editor. In visual mode gr runs the selection."),
             H::Key("enter in visual", "Run the selected text."),
@@ -1005,7 +1030,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("/  space /", "Filter rows. A row stays if any cell contains the text. Enter keeps the filter, esc clears it."),
             H::Key("s", "Sort by the current column. Press again to reverse."),
             H::Key("S", "Remove the sort."),
-            H::Key("v  V  enter", "View the whole cell. There, y copies it and q or esc closes."),
+            H::Key(
+                "v  V  enter",
+                "View the whole cell. There, y copies it and q or esc closes. JSON objects and arrays show as a tree: j/k move, l or enter opens a node, h closes it (or goes to the parent), z folds everything, Z unfolds everything, t switches between the tree and the text.",
+            ),
             H::Key("x", "Clear the error first, then the results."),
             H::Blank,
             H::Text("Copy and export"),
@@ -1022,6 +1050,11 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("u", "UPDATE the current cell. Primary key columns can't be edited this way."),
             H::Key("d", "DELETE the current row."),
             H::Key("i", "INSERT a new row with the same columns."),
+            H::Key(
+                "o",
+                "Follow the foreign key under the cursor: select the row it points to. Works when the rows come from one table (SELECT ... FROM table). A key over several columns uses each of them from this row.",
+            ),
+            H::Key("O", "The reverse: select the rows whose foreign keys point at this cell. If several tables or keys do, pick one from a list."),
             H::Blank,
             H::Text("Cell colours by type"),
             H::Key("integers", "Blue."),
@@ -1083,6 +1116,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("space c f", "Format the query."),
             H::Key("space c r", "Run the query."),
             H::Key("space c s", "Run the statement under the cursor."),
+            H::Key("space c t", "Run the query as one transaction."),
             H::Key("space c w", "Save the query."),
             H::Key("space c W", "Save the query under a new name."),
             H::Key("space c x", "Cancel the running query."),
@@ -1448,7 +1482,8 @@ impl App {
                     batch.push(event::read()?);
                 }
                 // Terminals like Warp type a dropped file's path as keystrokes rather than a bracketed paste.
-                if let Some(text) = burst_text(&batch) {
+                // Only when it names a file: held-down keys arrive in bursts too.
+                if let Some(text) = burst_text(&batch).filter(|t| dropped_paths(t).iter().any(|p| std::path::Path::new(p).is_file())) {
                     self.on_paste(text);
                 } else {
                     for e in batch {
@@ -1625,10 +1660,23 @@ impl App {
             _ = tx.send((db, tables, err));
         });
         self.status = Ok(sql.replace(COPY_LABEL, "copying"));
-        self.running = Some(Running { rx, cancel: None, started: Instant::now(), sql, conn: i });
+        self.running = Some(Running { rx, cancel: None, started: Instant::now(), sql, conn: i, atomic: false });
     }
 
     fn execute(&mut self, sql: Option<String>) {
+        self.run_sql(sql, false);
+    }
+
+    /// Runs the SQL as one transaction: it all commits, or a failure rolls it all back (sqlit's `gt`).
+    fn execute_atomic(&mut self, sql: Option<String>) {
+        if self.db.as_ref().is_some_and(|db| !db.transactions()) {
+            self.status = Err("this database can't run a script as one transaction".into());
+            return;
+        }
+        self.run_sql(sql, true);
+    }
+
+    fn run_sql(&mut self, sql: Option<String>, atomic: bool) {
         let sql = sql.unwrap_or_else(|| self.editor.lines().join("\n"));
         if sql.trim().is_empty() {
             return;
@@ -1645,10 +1693,10 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let q = sql.clone();
         std::thread::spawn(move || {
-            let (tables, err) = db::run_script(&mut *db, &q);
+            let (tables, err) = if atomic { db::run_script_atomic(&mut *db, &q) } else { db::run_script(&mut *db, &q) };
             _ = tx.send((db, tables, err));
         });
-        self.running = Some(Running { rx, cancel, started: Instant::now(), sql, conn: i });
+        self.running = Some(Running { rx, cancel, started: Instant::now(), sql, conn: i, atomic });
         self.status = Ok(String::new());
     }
 
@@ -1686,6 +1734,12 @@ impl App {
             (None, 1) => Ok(format!("{rows} rows in {elapsed:.0?}")),
             (None, n) => Ok(format!("{n} statements · {rows} rows in {elapsed:.0?}")),
         };
+        if run.atomic {
+            self.status = match &self.status {
+                Err(e) => Err(format!("{e} · rolled back")),
+                Ok(s) => Ok(format!("{s} · committed")),
+            };
+        }
         if self.error.is_none() && !run.sql.starts_with(COPY_LABEL) {
             self.remember(run.conn, run.sql.clone());
         }
@@ -2060,6 +2114,7 @@ impl App {
                 ('c', 'f') => self.format_query(),
                 ('c', 'r') => self.execute(None),
                 ('c', 's') => self.execute(Some(self.statement_at_cursor())),
+                ('c', 't') => self.execute_atomic(None),
                 ('c', 'w') => self.save(),
                 ('c', 'W') => self.popup = Some(Popup::SaveAs(input(self.doc_name.as_deref().unwrap_or("")))),
                 ('c', 'x') => self.cancel_query(),
@@ -2092,6 +2147,7 @@ impl App {
                 'c' => self.pending = Some(Pending::Gc),
                 'r' => self.execute(self.selected_text()),
                 's' => self.execute(Some(self.statement_at_cursor())),
+                't' => self.execute_atomic(self.selected_text()),
                 _ => {}
             },
             Pending::Gc if c == 'c' => {
@@ -2453,7 +2509,7 @@ impl App {
             ('K', None) => {
                 let Some(db) = self.idle_db() else { return true };
                 match db.object_ddl(kind, &schema, &name) {
-                    Ok(value) => self.popup = Some(Popup::Value { column: name, value }),
+                    Ok(value) => self.popup = Some(Popup::Value { column: name, value, tree: None }),
                     Err(e) => self.status = err(e),
                 }
             }
@@ -3289,6 +3345,59 @@ impl App {
         Some((o.schema.clone(), o.name.clone()))
     }
 
+    /// Selects the row the cursor's foreign key points to (o), or the rows whose keys point at this cell (O), like sqlit.
+    fn follow_key(&mut self, incoming: bool) {
+        let Some(&r) = self.res_rows.get(self.res_sel) else {
+            self.status = Err("no results".into());
+            return;
+        };
+        let Some((schema, table)) = self.result_source() else {
+            self.status = Err("can't tell which table these rows come from".into());
+            return;
+        };
+        let Some(db) = self.idle_db() else { return };
+        let keys = match db.foreign_keys() {
+            Ok(k) => k,
+            Err(e) => return self.status = err(e),
+        };
+        let q = self.quote;
+        let t = self.table();
+        let (headers, row, column) = (&t.headers, &t.rows[r], &t.headers[self.res_col]);
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let mut choices = vec![];
+        // Composite keys come as consecutive rows sharing a name.
+        for key in keys.chunk_by(|a, b| a.name == b.name && a.schema == b.schema && a.table == b.table) {
+            let (here, there) = key_ends(&key[0], incoming);
+            if !same(here.0, &schema) || !same(here.1, &table) || !key.iter().any(|k| same(key_ends(k, incoming).0.2, column)) {
+                continue;
+            }
+            let mut conds = vec![];
+            for k in key {
+                let (here, there) = key_ends(k, incoming);
+                match headers.iter().position(|h| same(h, here.2)).map(|i| row[i].as_str()) {
+                    Some("NULL") => return self.status = Err(format!("{} is NULL: no row to go to", here.2)),
+                    Some(v) => conds.push(format!("{} = {}", db::quote_ident(q, there.2), db::lit(v))),
+                    None => return self.status = Err(format!("the results lack {}, part of the key", here.2)),
+                }
+            }
+            let target = format!("{}.{}", db::quote_ident(q, there.0), db::quote_ident(q, there.1));
+            let cols: Vec<&str> = key.iter().map(|k| key_ends(k, incoming).1.2).collect();
+            choices.push((format!("{} ({})", there.1, cols.join(", ")), format!("SELECT * FROM {target} WHERE {}", conds.join(" AND "))));
+        }
+        match choices.len() {
+            0 if incoming => self.status = Err(format!("no foreign key references {table}.{column}")),
+            0 => self.status = Err(format!("{column} is not a foreign key")),
+            1 => self.run_follow(choices.remove(0).1),
+            _ => self.popup = Some(Popup::Follow { title: format!(" Rows referencing {column} "), choices, sel: 0 }),
+        }
+    }
+
+    fn run_follow(&mut self, sql: String) {
+        self.set_query(&sql);
+        self.doc_name = None;
+        self.execute(Some(sql));
+    }
+
     /// Writes an UPDATE (u), DELETE (d) or INSERT (i) for the cursor row into the editor for review, like sqlit.
     fn write_dml(&mut self, kind: char) {
         let Some(&r) = self.res_rows.get(self.res_sel) else {
@@ -3510,6 +3619,8 @@ impl App {
             KeyCode::Char('u') => self.write_dml('u'),
             KeyCode::Char('d') => self.write_dml('d'),
             KeyCode::Char('i') => self.write_dml('i'),
+            KeyCode::Char('o') => self.follow_key(false),
+            KeyCode::Char('O') => self.follow_key(true),
             KeyCode::Char('f' | 'F') if !self.table().headers.is_empty() => self.popup = Some(Popup::Columns { input: input(""), sel: 0 }),
             KeyCode::Char('s') if !self.table().headers.is_empty() => {
                 let asc = self.sort != Some((self.res_col, true));
@@ -3530,7 +3641,8 @@ impl App {
                 let Some(&r) = self.res_rows.get(self.res_sel) else { return true };
                 let t = self.table();
                 let Some(value) = t.rows[r].get(self.res_col).cloned() else { return true };
-                self.popup = Some(Popup::Value { column: t.headers[self.res_col].clone(), value });
+                let tree = JsonTree::parse(&value);
+                self.popup = Some(Popup::Value { column: t.headers[self.res_col].clone(), value, tree });
             }
             KeyCode::Esc if !self.res_filter.is_empty() => {
                 self.res_filter.clear();
@@ -3614,6 +3726,12 @@ impl App {
                     }
                 }
             }
+            Popup::Follow { choices, sel, .. } => match key.code {
+                _ if down || key.code == KeyCode::Char('j') => *sel = (*sel + 1).min(choices.len() - 1),
+                _ if up || key.code == KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                KeyCode::Enter => return self.run_follow(std::mem::take(&mut choices[*sel].1)),
+                _ => {}
+            },
             Popup::MoveTo { schema, table, dests, sel } => match key.code {
                 _ if down || key.code == KeyCode::Char('j') => *sel = (*sel + 1).min(dests.len() - 1),
                 _ if up || key.code == KeyCode::Char('k') => *sel = sel.saturating_sub(1),
@@ -3668,10 +3786,15 @@ impl App {
                     _ => {}
                 }
             }
-            Popup::Value { value, .. } => match key.code {
+            Popup::Value { value, tree, .. } => match key.code {
                 KeyCode::Char('y') => return self.copy(value.clone()),
                 KeyCode::Char('q') => return,
-                _ => {}
+                KeyCode::Char('t') if let Some(tree) = tree => tree.text = !tree.text,
+                code => {
+                    if let Some(tree) = tree.as_mut().filter(|t| !t.text) {
+                        tree.on_key(code);
+                    }
+                }
             },
             Popup::Confirm { action, .. } => {
                 if key.code != KeyCode::Char('y') {
@@ -4473,6 +4596,16 @@ impl App {
                     &mut state,
                 );
             }
+            Popup::Follow { title, choices, sel } => {
+                let title = format!("{title}— enter pick · esc cancel ");
+                let w = choices.iter().map(|(l, _)| l.chars().count() + 4).max().unwrap_or(30).max(title.chars().count() + 2) as u16;
+                let r = centered(area, w, choices.len() as u16 + 2);
+                clear(f, r);
+                let lines: Vec<Line> = choices.iter().map(|(l, _)| Line::from(format!(" {l} "))).collect();
+                let mut state = ListState::default().with_selected(Some(*sel));
+                let list = List::new(lines).block(boxed(title)).highlight_style(Style::new().reversed());
+                f.render_stateful_widget(list, r, &mut state);
+            }
             Popup::MoveTo { table, dests, sel, .. } => {
                 let w = dests.iter().map(|(l, _)| l.chars().count() as u16 + 4).max().unwrap_or(30).max(44);
                 let r = centered(area, w, dests.len() as u16 + 2);
@@ -4510,11 +4643,22 @@ impl App {
                 self.help_height = page.height;
                 f.render_widget(Paragraph::new(lines).scroll((*scroll, 0)), page);
             }
-            Popup::Value { column, value } => {
+            Popup::Value { column, value, tree } => {
                 let r = centered(area, area.width * 3 / 4, area.height * 2 / 3);
                 clear(f, r);
-                let title = format!(" {column} — y copy · esc close ");
-                f.render_widget(Paragraph::new(value.as_str()).wrap(Wrap { trim: false }).block(boxed(title)), r);
+                match tree.as_ref().filter(|t| !t.text) {
+                    Some(tree) => {
+                        let title = format!(" {column} — h/l fold · z/Z fold all · t text · y copy · esc close ");
+                        let mut state = ListState::default().with_selected(Some(tree.sel));
+                        let list = List::new(tree.lines()).block(boxed(title)).highlight_style(Style::new().reversed());
+                        f.render_stateful_widget(list, r, &mut state);
+                    }
+                    None => {
+                        let hint = if tree.is_some() { "t tree · " } else { "" };
+                        let title = format!(" {column} — {hint}y copy · esc close ");
+                        f.render_widget(Paragraph::new(value.as_str()).wrap(Wrap { trim: false }).block(boxed(title)), r);
+                    }
+                }
             }
             Popup::Confirm { message, .. } => {
                 let w = area.width.min(80);
@@ -5039,9 +5183,140 @@ fn tab_label(i: usize, sql: &str) -> String {
     format!(" {} {sql} ", i + 1)
 }
 
+/// (schema, table, column) of one key column: the side the rows are on, then the other side.
+type KeyEnd<'a> = (&'a str, &'a str, &'a str);
+
+fn key_ends(k: &db::ForeignKey, incoming: bool) -> (KeyEnd<'_>, KeyEnd<'_>) {
+    let from = (k.schema.as_str(), k.table.as_str(), k.column.as_str());
+    let to = (k.ref_schema.as_str(), k.ref_table.as_str(), k.ref_column.as_str());
+    if incoming { (to, from) } else { (from, to) }
+}
+
+/// A JSON value as one line per node, foldable like a file tree.
+struct JsonTree {
+    nodes: Vec<JsonNode>,
+    folded: BTreeSet<usize>,
+    /// Index into `visible()`.
+    sel: usize,
+    /// Showing the raw text instead (`t`).
+    text: bool,
+}
+
+struct JsonNode {
+    depth: usize,
+    label: String,
+    /// One past the node's last descendant; more than its own index + 1 for an object or array with members.
+    end: usize,
+}
+
+impl JsonTree {
+    /// A tree for JSON objects and arrays; None for anything else.
+    fn parse(value: &str) -> Option<JsonTree> {
+        let v: serde_json::Value = serde_json::from_str(value.trim()).ok().filter(|v: &serde_json::Value| v.is_object() || v.is_array())?;
+        let mut nodes = vec![];
+        json_nodes(None, &v, 0, &mut nodes);
+        Some(JsonTree { nodes, folded: BTreeSet::new(), sel: 0, text: false })
+    }
+
+    fn visible(&self) -> Vec<usize> {
+        let mut out = vec![];
+        let mut i = 0;
+        while i < self.nodes.len() {
+            out.push(i);
+            i = if self.folded.contains(&i) { self.nodes[i].end } else { i + 1 };
+        }
+        out
+    }
+
+    fn has_children(&self, i: usize) -> bool {
+        self.nodes[i].end > i + 1
+    }
+
+    fn on_key(&mut self, code: KeyCode) {
+        let vis = self.visible();
+        let at = vis[self.sel.min(vis.len() - 1)];
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => self.sel = (self.sel + 1).min(vis.len() - 1),
+            KeyCode::Char('k') | KeyCode::Up => self.sel = self.sel.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => self.sel = 0,
+            KeyCode::Char('G') | KeyCode::End => self.sel = vis.len() - 1,
+            KeyCode::Char('l' | ' ') | KeyCode::Right | KeyCode::Enter => _ = self.folded.remove(&at),
+            KeyCode::Char('h') | KeyCode::Left if self.has_children(at) && !self.folded.contains(&at) => _ = self.folded.insert(at),
+            // On a leaf or a folded node, h goes to the parent.
+            KeyCode::Char('h') | KeyCode::Left => {
+                let depth = self.nodes[at].depth;
+                if let Some(p) = vis[..self.sel].iter().rposition(|&i| self.nodes[i].depth < depth) {
+                    self.sel = p;
+                }
+            }
+            KeyCode::Char('z') => {
+                self.folded = (1..self.nodes.len()).filter(|&i| self.has_children(i)).collect();
+                self.sel = 0;
+            }
+            KeyCode::Char('Z') => self.folded.clear(),
+            _ => {}
+        }
+    }
+
+    fn lines(&self) -> Vec<Line<'static>> {
+        let t = theme::get();
+        self.visible()
+            .into_iter()
+            .map(|i| {
+                let n = &self.nodes[i];
+                let mark = match (self.has_children(i), self.folded.contains(&i)) {
+                    (false, _) => "  ",
+                    (true, true) => "▸ ",
+                    (true, false) => "▾ ",
+                };
+                Line::from(vec![Span::raw("  ".repeat(n.depth)), Span::styled(mark, Style::new().fg(t.muted)), Span::raw(n.label.clone())])
+            })
+            .collect()
+    }
+}
+
+fn json_nodes(key: Option<String>, v: &serde_json::Value, depth: usize, out: &mut Vec<JsonNode>) {
+    use serde_json::Value;
+    let at = out.len();
+    let name = key.map_or(String::new(), |k| format!("{k}: "));
+    let label = match v {
+        Value::Object(m) if !m.is_empty() => format!("{name}{{{} keys}}", m.len()),
+        Value::Array(a) if !a.is_empty() => format!("{name}[{} items]", a.len()),
+        v => format!("{name}{v}"),
+    };
+    out.push(JsonNode { depth, label, end: at + 1 });
+    match v {
+        Value::Object(m) => m.iter().for_each(|(k, c)| json_nodes(Some(k.clone()), c, depth + 1, out)),
+        Value::Array(a) => a.iter().enumerate().for_each(|(i, c)| json_nodes(Some(i.to_string()), c, depth + 1, out)),
+        _ => {}
+    }
+    out[at].end = out.len();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_tree_folds() {
+        assert!(JsonTree::parse("42").is_none() && JsonTree::parse("not json").is_none());
+        let mut t = JsonTree::parse(r#"{"b": 1, "a": {"x": [1, 2], "y": {}}}"#).unwrap();
+        let labels = |t: &JsonTree| t.visible().iter().map(|&i| t.nodes[i].label.clone()).collect::<Vec<_>>();
+        // Keys keep their order; empty containers are leaves.
+        assert_eq!(labels(&t), ["{2 keys}", "b: 1", "a: {2 keys}", "x: [2 items]", "0: 1", "1: 2", "y: {}"]);
+        t.on_key(KeyCode::Char('z'));
+        assert_eq!(labels(&t), ["{2 keys}", "b: 1", "a: {2 keys}"]);
+        t.sel = 2;
+        t.on_key(KeyCode::Char('l'));
+        assert_eq!(labels(&t).len(), 5, "a opens; x stays folded");
+        t.sel = 4;
+        t.on_key(KeyCode::Char('h'));
+        assert_eq!(t.sel, 2, "h on a leaf goes to its parent");
+        t.on_key(KeyCode::Char('h'));
+        assert_eq!(labels(&t).len(), 3, "h on an open node folds it");
+        t.on_key(KeyCode::Char('Z'));
+        assert_eq!(labels(&t).len(), 7);
+    }
 
     #[test]
     fn names_connections_without_secrets() {

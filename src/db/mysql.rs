@@ -104,6 +104,17 @@ impl Db for MySql {
         Dialect::MySql
     }
 
+    /// MySQL's referential_constraints names every primary key PRIMARY, so read the reference off key_column_usage.
+    fn foreign_keys_sql(&self) -> &'static str {
+        "SELECT constraint_name, table_schema, table_name, column_name, referenced_table_schema, referenced_table_name, \
+         referenced_column_name FROM information_schema.key_column_usage \
+         WHERE referenced_table_name IS NOT NULL AND table_schema = DATABASE() ORDER BY 2, 3, 1, ordinal_position"
+    }
+
+    fn transactions(&self) -> bool {
+        true
+    }
+
     fn column_types(&self) -> &'static [&'static str] {
         &[
             "int",

@@ -244,6 +244,15 @@ impl Db for Tunneled {
     fn has_foreign_keys(&self) -> bool {
         self.db.has_foreign_keys()
     }
+    fn foreign_keys_sql(&self) -> &'static str {
+        self.db.foreign_keys_sql()
+    }
+    fn foreign_keys(&mut self) -> Result<Vec<super::ForeignKey>> {
+        self.db.foreign_keys()
+    }
+    fn transactions(&self) -> bool {
+        self.db.transactions()
+    }
     fn column_types(&self) -> &'static [&'static str] {
         self.db.column_types()
     }
