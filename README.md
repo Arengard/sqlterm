@@ -137,6 +137,17 @@ DuckDB connections run `~/.duckdbrc` first, the same way the `duckdb` CLI does, 
 ## Results
 
 - **Moving around:** move with `h j k l`, `w b`, `gg G` and `ctrl+d/u`. `f` jumps to a column by fuzzy name.
+- **Layouts:** `t` switches between five, and the choice is remembered:
+  - **standard:** lines between columns, types under the names, zebra stripes.
+  - **grid:** also lines between rows.
+  - **minimal:** no vertical lines, like psql.
+  - **compact:** names only and no padding, for the most data on screen.
+  - **record:** one row at a time, a field per line. `h`/`l` change the row and `j`/`k` the field.
+- **Shaping the table:**
+  - `#` turns number formatting on or off: thousands separators, and decimals lined up on the point. Copies and exports keep the plain values.
+  - `<` and `>` resize the current column, and `=` fits every column to its content.
+  - `|` freezes the columns up to the cursor, so they stay on the left while you scroll right.
+  - The current cell, its row number and its column name are highlighted.
 - **Filter and sort:** `/` filters the rows. `s` sorts by the current column, and `S` removes the sort.
 - **Viewing cells:** `v` or `enter` shows a whole cell. JSON objects and arrays open as a tree: `l`/`h` unfold and fold a node, `z`/`Z` fold or unfold everything, and `t` switches to the plain text.
 - **Following foreign keys:** `o` selects the row the foreign key under the cursor points to. `O` does the reverse and selects the rows that point at this cell, with a list to pick from when several tables do. This works when the results come from one table, and with keys over several columns.
@@ -216,7 +227,9 @@ Press `space` in any pane outside insert mode to see the menu.
 
 ## Customizing
 
-- **Colorschemes:** `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `rose-pine`, `rose-pine-moon`, `rose-pine-dawn`, `kanagawa`, `nord`, `gruvbox`, `gruvbox-light`, `dracula`, `everforest`, `monokai`, `solarized-dark`, `solarized-light`, and `terminal`, which uses your terminal's own colors. Pick one with `space u C` (you get a live preview) or set it with `:colorscheme name`.
+- **Colorschemes:** 40 of them, picked with `space u C` (you get a live preview) or set with `:colorscheme name`. `terminal` uses your terminal's own colors. The others come from the most-starred Neovim themes on GitHub, with each project's own palette:
+  - **Dark:** `tokyo-night`, `tokyo-night-storm`, `tokyo-night-moon`, `catppuccin-mocha`, `catppuccin-macchiato`, `catppuccin-frappe`, `rose-pine`, `rose-pine-moon`, `kanagawa`, `kanagawa-dragon`, `nightfox`, `one-dark`, `github-dark`, `gruvbox`, `gruvbox-material`, `everforest`, `nord`, `dracula`, `monokai`, `sonokai`, `ayu-dark`, `ayu-mirage`, `flexoki-dark`, `moonfly`, `cyberdream`, `solarized-dark`.
+  - **Light:** `catppuccin-latte`, `tokyo-night-day`, `rose-pine-dawn`, `kanagawa-lotus`, `dayfox`, `one-light`, `github-light`, `gruvbox-light`, `everforest-light`, `ayu-light`, `flexoki-light`, `cyberdream-light`, `solarized-light`.
 - **Key mappings:** `space u k`, or edit `keymaps.json` by hand. Mappings work like vim's `noremap`, in vim notation:
 
   ```json

@@ -69,6 +69,12 @@ pub struct Settings {
     /// Rows the TUI keeps of a result; the rest isn't read into memory.
     #[serde(default = "default_max_rows")]
     pub max_rows: usize,
+    /// How the results grid looks: standard, grid, minimal, compact or record.
+    #[serde(default)]
+    pub table_layout: String,
+    /// Thousands separators and decimals aligned on the point.
+    #[serde(default = "yes")]
+    pub number_format: bool,
 }
 
 fn default_max_rows() -> usize {
@@ -81,7 +87,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: String::new(), vim: true, folders: BTreeMap::new(), max_rows: default_max_rows() }
+        Settings { theme: String::new(), vim: true, folders: BTreeMap::new(), max_rows: default_max_rows(), table_layout: String::new(), number_format: true }
     }
 }
 
