@@ -62,6 +62,9 @@ pub struct Settings {
     /// Vim-style modal editing in the query editor; off, it always types.
     #[serde(default = "yes")]
     pub vim: bool,
+    /// Connection name -> folder path such as `work/prod`; connections without one sit at the top.
+    #[serde(default)]
+    pub folders: BTreeMap<String, String>,
 }
 
 fn yes() -> bool {
@@ -70,7 +73,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: String::new(), vim: true }
+        Settings { theme: String::new(), vim: true, folders: BTreeMap::new() }
     }
 }
 

@@ -112,7 +112,9 @@ DuckDB connections run `~/.duckdbrc` first, the same way the `duckdb` CLI does, 
 - **SSH tunnels:** add `?ssh=user@jumphost:22` to any network URL, with `ssh_password=…` or `ssh_key=~/.ssh/key`. Without either, sqlterm tries your SSH agent and then your `~/.ssh` keys. The jump host's key is checked against `~/.ssh/known_hosts`.
 - **Password managers:** add `password_command=` to the URL and sqlterm runs that command each time it connects, using its output as the password. For example, `postgres://me@db/app?password_command=op read op://Work/db/password`. The URL needs a user. Write `&` inside the command as `%26`. In `sqlserver://` strings, use `;password_command=…;` and leave `;` out of the command.
 - **Passwords:** passwords and tokens go to the OS keyring (Keychain, Credential Manager or Secret Service). `connections.json` stores `<keyring>` in their place.
-- **In the explorer:** `e` edits a connection, `D` duplicates it, `d` deletes it and `x` disconnects.
+- **In the explorer:** `e` edits a connection, `D` duplicates it, `d` deletes it and `x` disconnects. While you type a URL, `ctrl+t` tests it without saving.
+- **Folders:** `m` moves a connection to a folder. Type a path such as `work/prod` (a `/` nests folders), or leave it empty for the top level. On a folder, `M` renames it and `d` deletes it, which moves its connections up a level. Folders are saved in `settings.json`.
+- **Several at once:** `v` starts a selection of connections and `j`/`k` extend it. `d` then deletes them all and `m` moves them all to a folder.
 
 ## The query editor
 
@@ -228,7 +230,7 @@ sqlterm keeps its files in `~/Library/Application Support/sqlterm/` on macOS, `~
 | `connections.json` | Your connections: name to URL, with secrets moved to the keyring |
 | `query_history.json` | The last 500 queries per connection, with stars |
 | `saved_queries.json` | Saved queries per connection |
-| `settings.json` | Colorscheme and vim mode |
+| `settings.json` | Colorscheme, vim mode and connection folders |
 | `keymaps.json` | Your key mappings |
 
 If you used sqlterm when it was called rlduck, your old folder is moved here the first time you start it, and saved passwords are still read from the keyring.

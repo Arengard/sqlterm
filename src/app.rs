@@ -458,7 +458,9 @@ struct KeyRow {
 }
 
 enum ConfirmAction {
-    DeleteConnection(usize),
+    DeleteConnections(Vec<String>),
+    /// Deletes a connection folder; what's in it moves up a level.
+    DeleteFolder(String),
     RunSql(String),
     /// Copy schema.table to connection `conn`.
     CopyTo {
@@ -482,17 +484,43 @@ enum Dest {
 
 /// An explorer change waiting for the name or type the prompt asks for.
 enum PendingOp {
-    Rename { kind: Kind, schema: String, name: String },
-    RenameColumn { schema: String, table: String, column: String },
-    Copy { schema: String, name: String },
+    Rename {
+        kind: Kind,
+        schema: String,
+        name: String,
+    },
+    RenameColumn {
+        schema: String,
+        table: String,
+        column: String,
+    },
+    Copy {
+        schema: String,
+        name: String,
+    },
     CreateDatabase,
-    RenameDatabase { name: String },
-    ForeignKey { schema: String, table: String, column: String },
-    SetType { schema: String, table: String, column: String },
+    RenameDatabase {
+        name: String,
+    },
+    ForeignKey {
+        schema: String,
+        table: String,
+        column: String,
+    },
+    SetType {
+        schema: String,
+        table: String,
+        column: String,
+    },
+    /// Puts these connections in the folder typed; empty is the top level.
+    MoveToFolder(Vec<String>),
+    RenameFolder(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
+    /// Index into `App::conn_folders()`.
+    ConnFolder(usize),
     Conn(usize),
     /// The server's databases (SQL Server); enter on one switches to it.
     Databases,
@@ -594,6 +622,10 @@ struct App {
     expanded: bool,
     objects: Vec<Node>,
     open_folders: BTreeSet<Kind>,
+    /// Connection folders the user closed; the rest show open.
+    closed_conn_folders: BTreeSet<String>,
+    /// Visual selection of connections in the explorer (`v`): the connection it started on.
+    tree_visual: Option<usize>,
     /// The server's databases and the current one, where it has several.
     databases: (Vec<String>, String),
     databases_open: bool,
@@ -728,7 +760,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("a  n", "In the explorer, add a new connection."),
             H::Key("space d n", "Add a new connection from anywhere."),
             H::Text(
-                "sqlterm asks for a name, then for a URL or file path. It tries to open it and saves it only if that works. If it fails, the error shows at the bottom and the prompt stays open so you can fix it.",
+                "sqlterm asks for a name, then for a URL or file path. It tries to open it and saves it only if that works. If it fails, the error shows at the bottom and the prompt stays open so you can fix it. While typing the URL, ctrl+t tests it without saving.",
             ),
             H::Blank,
             H::Text("What you can type as the URL or path"),
@@ -791,8 +823,16 @@ const HELP_SECTIONS: &[HelpSection] = &[
             ),
             H::Key("e  r", "Edit the connection. It asks for the name, then the URL, both filled in."),
             H::Key("D", "Duplicate the connection under a new name."),
+            H::Key("m", "Move the connection to a folder. Type a path such as work or work/prod (a / nests folders); leave it empty for the top level."),
+            H::Key("v", "Select several connections: j/k extend the selection, then d deletes them all or m moves them all to a folder. esc cancels."),
             H::Key("d  delete", "Delete the connection. It asks y/n first."),
             H::Key("x  space d x", "Disconnect."),
+            H::Blank,
+            H::Text("Connection folders"),
+            H::Key("l  h  enter", "On a folder: open or close it. h on a connection in a folder goes to the folder."),
+            H::Key("M  r", "Rename the folder. Its subfolders and connections move with it."),
+            H::Key("d", "Delete the folder. Its connections and subfolders move up a level; no connection is deleted."),
+            H::Text("Folders are saved in settings.json."),
             H::Blank,
             H::Text("Databases the picker finds"),
             H::Key(
@@ -1229,7 +1269,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 "These live in the sqlterm config folder: ~/Library/Application Support/sqlterm/ on macOS, ~/.config/sqlterm/ on Linux. Only your user can read them.",
             ),
             H::Key("connections.json", "Saved connections: name and URL. Passwords and tokens are in the OS keyring; the file has <keyring> in their place."),
-            H::Key("settings.json", "The colorscheme and whether vim mode is on."),
+            H::Key("settings.json", "The colorscheme, whether vim mode is on, and the connection folders."),
             H::Key(
                 "keymaps.json",
                 "Your key mappings, by context (global, explorer, results, normal, insert, visual), in vim notation: {\"normal\": {\"H\": \"^\"}, \"global\": {\"<C-p>\": \"<leader>dc\"}}. A mapped key does what the keys it stands for do. space u k edits it for you.",
@@ -1428,6 +1468,8 @@ impl App {
             expanded: false,
             objects: vec![],
             open_folders: BTreeSet::new(),
+            closed_conn_folders: BTreeSet::new(),
+            tree_visual: None,
             databases: Default::default(),
             databases_open: false,
             all_columns: None,
@@ -1557,6 +1599,7 @@ impl App {
     // ---- connections ----
 
     fn connect(&mut self, i: usize) {
+        self.reveal_conn(i);
         match db::open_with_notes(&crate::secrets::load(&self.conns[i].name, &self.conns[i].url)) {
             Ok((db, notes)) => self.adopt(i, db, &notes),
             Err(e) => self.status = err(e),
@@ -2241,9 +2284,38 @@ impl App {
     // ---- explorer ----
 
     fn tree_items(&self) -> Vec<Item> {
-        let needle = self.tree_filter.to_lowercase();
         let mut out = vec![];
-        for i in 0..self.conns.len() {
+        self.push_tree(&self.conn_folders(), "", &mut out);
+        out
+    }
+
+    /// Every connection folder, parents included, sorted so a parent comes before its children.
+    fn conn_folders(&self) -> Vec<String> {
+        let mut all = BTreeSet::new();
+        for path in self.settings.folders.values() {
+            let mut at = path.as_str();
+            while !at.is_empty() {
+                all.insert(at.to_string());
+                at = parent_folder(at);
+            }
+        }
+        all.into_iter().collect()
+    }
+
+    fn folder_of(&self, i: usize) -> &str {
+        self.settings.folders.get(&self.conns[i].name).map_or("", String::as_str)
+    }
+
+    /// The folders, then the connections, in `parent`, and what's open beneath them.
+    fn push_tree(&self, folders: &[String], parent: &str, out: &mut Vec<Item>) {
+        for (f, path) in folders.iter().enumerate().filter(|(_, p)| parent_folder(p) == parent) {
+            out.push(Item::ConnFolder(f));
+            if !self.closed_conn_folders.contains(path) {
+                self.push_tree(folders, path, out);
+            }
+        }
+        let needle = self.tree_filter.to_lowercase();
+        for i in (0..self.conns.len()).filter(|&i| self.folder_of(i) == parent) {
             out.push(Item::Conn(i));
             if self.active != Some(i) || !(self.expanded || !needle.is_empty()) {
                 continue;
@@ -2271,7 +2343,56 @@ impl App {
                 }
             }
         }
-        out
+    }
+
+    /// The connections in the explorer's visual selection, in tree order.
+    fn selected_conns(&self) -> Vec<usize> {
+        let Some(anchor) = self.tree_visual else { return vec![] };
+        let items = self.tree_items();
+        let Some(a) = items.iter().position(|it| *it == Item::Conn(anchor)) else { return vec![] };
+        let (lo, hi) = (a.min(self.tree_sel), a.max(self.tree_sel).min(items.len().saturating_sub(1)));
+        // Connections given on the command line aren't saved, so there's nothing to delete or move.
+        items[lo..=hi].iter().filter_map(|it| if let Item::Conn(i) = *it { self.conns[i].saved.then_some(i) } else { None }).collect()
+    }
+
+    fn save_folders(&mut self) {
+        if let Err(e) = crate::save_settings(&self.settings) {
+            self.status = err(e);
+        }
+    }
+
+    fn move_to_folder_prompt(&mut self, names: Vec<String>) {
+        let current = self.settings.folders.get(&names[0]).cloned().unwrap_or_default();
+        let what = if names.len() == 1 { names[0].clone() } else { format!("{} connections", names.len()) };
+        let title = format!(" Folder for {what} (a/b nests, empty: top level) ");
+        self.popup = Some(Popup::ObjectPrompt { title, input: input(&current), op: PendingOp::MoveToFolder(names) });
+    }
+
+    /// Moves everything in folder `old` (subfolders too) to `new`; `new` empty puts it at the top level.
+    fn rename_folder(&mut self, old: &str, new: &str) {
+        let under = format!("{old}/");
+        for path in self.settings.folders.values_mut() {
+            if path == old || path.starts_with(&under) {
+                *path = format!("{new}/{}", &path[old.len()..]).trim_matches('/').replace("//", "/");
+            }
+        }
+        self.settings.folders.retain(|_, p| !p.is_empty());
+        self.save_folders();
+    }
+
+    fn select_folder(&mut self, path: &str) {
+        if let Some(f) = self.conn_folders().iter().position(|p| p == path) {
+            self.select_item(Item::ConnFolder(f));
+        }
+    }
+
+    /// Opens the folders on the way to connection `i`.
+    fn reveal_conn(&mut self, i: usize) {
+        let mut at = self.folder_of(i).to_string();
+        while !at.is_empty() {
+            self.closed_conn_folders.remove(&at);
+            at = parent_folder(&at).to_string();
+        }
     }
 
     fn select_item(&mut self, item: Item) {
@@ -2294,6 +2415,28 @@ impl App {
         }
         let items = self.tree_items();
         let item = items.get(self.tree_sel).copied();
+        if self.tree_visual.is_some() {
+            match key.code {
+                KeyCode::Char('j' | 'k' | 'g' | 'G') | KeyCode::Down | KeyCode::Up | KeyCode::Home | KeyCode::End => {}
+                KeyCode::Char('d') | KeyCode::Delete => {
+                    let names: Vec<String> = self.selected_conns().into_iter().map(|i| self.conns[i].name.clone()).collect();
+                    let message = format!("Delete {} connections: {}? (y/n)", names.len(), names.join(", "));
+                    self.popup = Some(Popup::Confirm { message, action: ConfirmAction::DeleteConnections(names) });
+                    self.tree_visual = None;
+                    return true;
+                }
+                KeyCode::Char('m') => {
+                    let names: Vec<String> = self.selected_conns().into_iter().map(|i| self.conns[i].name.clone()).collect();
+                    self.move_to_folder_prompt(names);
+                    self.tree_visual = None;
+                    return true;
+                }
+                _ => {
+                    self.tree_visual = None;
+                    return true;
+                }
+            }
+        }
         if let Some(it @ (Item::Obj(_) | Item::Column(..) | Item::Folder(Kind::Table))) = item
             && self.on_object_key(it, key)
         {
@@ -2343,20 +2486,56 @@ impl App {
                     self.connect(i);
                 }
             }
-            Item::Conn(i) if close && self.active == Some(i) => self.expanded = false,
+            Item::Conn(i) if close && self.active == Some(i) && self.expanded => self.expanded = false,
+            Item::Conn(i) if close && !self.folder_of(i).is_empty() => {
+                let path = self.folder_of(i).to_string();
+                self.select_folder(&path);
+            }
+            Item::Conn(i) if key.code == KeyCode::Char('v') && self.conns[i].saved => self.tree_visual = Some(i),
+            Item::Conn(i) if key.code == KeyCode::Char('m') && self.conns[i].saved => self.move_to_folder_prompt(vec![self.conns[i].name.clone()]),
+            Item::ConnFolder(f) => {
+                let path = self.conn_folders()[f].clone();
+                match key.code {
+                    _ if open => {
+                        if !self.closed_conn_folders.remove(&path) {
+                            self.closed_conn_folders.insert(path);
+                        }
+                    }
+                    _ if close && !self.closed_conn_folders.contains(&path) => _ = self.closed_conn_folders.insert(path),
+                    _ if close => self.select_folder(parent_folder(&path).to_string().as_str()),
+                    KeyCode::Char('M' | 'r') => {
+                        let title = format!(" Rename folder {path} (a/b nests) ");
+                        self.popup = Some(Popup::ObjectPrompt { title, input: input(&path), op: PendingOp::RenameFolder(path) });
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete => {
+                        let up = match parent_folder(&path) {
+                            "" => "the top level".to_string(),
+                            p => p.to_string(),
+                        };
+                        let message = format!("Delete folder {path}? Its connections move to {up}. (y/n)");
+                        self.popup = Some(Popup::Confirm { message, action: ConfirmAction::DeleteFolder(path) });
+                    }
+                    _ => return false,
+                }
+            }
             Item::Conn(i) if matches!(key.code, KeyCode::Char('e' | 'r')) => {
                 self.popup = Some(Popup::Prompt { input: input(&self.conns[i].name), name: None, editing: Some(i) });
             }
             Item::Conn(i) if matches!(key.code, KeyCode::Char('d') | KeyCode::Delete) => {
                 let message = format!("Delete connection {}? (y/n)", self.conns[i].name);
-                self.popup = Some(Popup::Confirm { message, action: ConfirmAction::DeleteConnection(i) });
+                self.popup = Some(Popup::Confirm { message, action: ConfirmAction::DeleteConnections(vec![self.conns[i].name.clone()]) });
             }
             Item::Conn(i) if key.code == KeyCode::Char('D') => {
                 let c = &self.conns[i];
                 let name = (2..).map(|n| format!("{} {n}", c.name)).find(|n| !self.conns.iter().any(|c| c.name == *n)).unwrap();
                 // The copy's secrets go to the keyring under its own name, so read the original's.
+                let folder = self.settings.folders.get(&c.name).cloned();
                 self.conns.push(Conn { name: name.clone(), url: crate::secrets::load(&c.name, &c.url), saved: true });
                 self.save_conns();
+                if let Some(folder) = folder {
+                    self.settings.folders.insert(name.clone(), folder);
+                    self.save_folders();
+                }
                 self.status = Ok(format!("duplicated as {name}"));
             }
             Item::Databases if open => self.databases_open = !self.databases_open,
@@ -2589,6 +2768,30 @@ impl App {
 
     /// Runs the change a prompt asked for, `text` being what was typed.
     fn run_object_op(&mut self, op: &PendingOp, text: &str) {
+        match op {
+            PendingOp::MoveToFolder(names) => {
+                let path = normalize_folder(text);
+                for name in names {
+                    match path.as_str() {
+                        "" => self.settings.folders.remove(name),
+                        p => self.settings.folders.insert(name.clone(), p.to_string()),
+                    };
+                }
+                self.save_folders();
+                let to = if path.is_empty() { "the top level".to_string() } else { path };
+                self.status = Ok(format!("moved {} to {to}", names.join(", ")));
+                if let Some(i) = self.conns.iter().position(|c| c.name == names[0]) {
+                    self.reveal_conn(i);
+                    self.select_item(Item::Conn(i));
+                }
+                return;
+            }
+            PendingOp::RenameFolder(old) => {
+                self.rename_folder(old, &normalize_folder(text));
+                return;
+            }
+            _ => {}
+        }
         let q = |s: &str| db::quote_ident(self.quote, s);
         let database_sql = match op {
             PendingOp::CreateDatabase => Some(format!("CREATE DATABASE {}", q(text))),
@@ -2617,7 +2820,11 @@ impl App {
                 (db::Ddl::RenameColumn { schema, table, column, to: text }, (Kind::Table, table.clone(), Some(text.into())))
             }
             PendingOp::Copy { schema, name } => (db::Ddl::Copy { schema, name, to: text }, (Kind::Table, text.into(), None)),
-            PendingOp::CreateDatabase | PendingOp::RenameDatabase { .. } | PendingOp::ForeignKey { .. } => unreachable!("handled above"),
+            PendingOp::CreateDatabase
+            | PendingOp::RenameDatabase { .. }
+            | PendingOp::ForeignKey { .. }
+            | PendingOp::MoveToFolder(_)
+            | PendingOp::RenameFolder(_) => unreachable!("handled above"),
             PendingOp::SetType { schema, table, column } => {
                 (db::Ddl::SetType { schema, table, column, ty: text }, (Kind::Table, table.clone(), Some(column.clone())))
             }
@@ -3787,17 +3994,27 @@ impl App {
                         let (schema, table, conn) = (std::mem::take(schema), std::mem::take(table), *conn);
                         self.copy_to(schema, table, conn);
                     }
-                    &mut ConfirmAction::DeleteConnection(i) => {
-                        if self.active == Some(i) {
-                            self.disconnect();
+                    ConfirmAction::DeleteConnections(names) => {
+                        for name in names.iter() {
+                            let Some(i) = self.conns.iter().position(|c| c.name == *name) else { continue };
+                            if self.active == Some(i) {
+                                self.disconnect();
+                            }
+                            if let Some(a) = self.active.as_mut().filter(|a| **a > i) {
+                                *a -= 1;
+                            }
+                            self.conns.remove(i);
+                            self.settings.folders.remove(name);
                         }
-                        if let Some(a) = self.active.as_mut().filter(|a| **a > i) {
-                            *a -= 1;
-                        }
-                        let c = self.conns.remove(i);
                         self.save_conns();
-                        self.status = Ok(format!("deleted {}", c.name));
+                        self.save_folders();
+                        self.status = Ok(format!("deleted {}", names.join(", ")));
                         self.tree_sel = self.tree_sel.min(self.tree_items().len().saturating_sub(1));
+                    }
+                    ConfirmAction::DeleteFolder(path) => {
+                        let up = parent_folder(path).to_string();
+                        self.rename_folder(path, &up);
+                        self.status = Ok(format!("deleted folder {path}"));
                     }
                 }
                 return;
@@ -3808,7 +4025,7 @@ impl App {
                     inp.input(key);
                 } else {
                     let text = inp.lines()[0].trim().to_string();
-                    if !text.is_empty() {
+                    if !text.is_empty() || matches!(op, PendingOp::MoveToFolder(_)) {
                         self.run_object_op(op, &text);
                     }
                     return;
@@ -4005,7 +4222,12 @@ impl App {
                 }
             }
             Popup::Prompt { input: inp, name, editing } => {
-                if key.code != KeyCode::Enter {
+                if ctrl && key.code == KeyCode::Char('t') && name.is_some() {
+                    self.status = match db::open_with_notes(inp.lines()[0].trim()) {
+                        Ok(_) => Ok("the connection works (enter saves it)".into()),
+                        Err(e) => err(e),
+                    };
+                } else if key.code != KeyCode::Enter {
                     inp.input(key);
                 } else {
                     let text = inp.lines()[0].trim().to_string();
@@ -4021,6 +4243,10 @@ impl App {
                                 let conn = Conn { name: name.take().unwrap(), url: text, saved: true };
                                 let i = match *editing {
                                     Some(i) => {
+                                        if let Some(folder) = self.settings.folders.remove(&self.conns[i].name) {
+                                            self.settings.folders.insert(conn.name.clone(), folder);
+                                            self.save_folders();
+                                        }
                                         self.conns[i] = conn;
                                         i
                                     }
@@ -4211,6 +4437,10 @@ impl App {
             return &[("type", "filter"), ("enter", "keep"), ("esc", "clear")];
         }
         match (self.pane, self.mode) {
+            (Pane::Explorer, _) if self.tree_visual.is_some() => &[("j/k", "extend"), ("d", "delete"), ("m", "move to folder"), ("esc", "cancel")],
+            (Pane::Explorer, _) if matches!(self.tree_items().get(self.tree_sel), Some(Item::ConnFolder(_))) => {
+                &[("l/h", "open/close"), ("M", "rename"), ("d", "delete folder"), ("?", "help")]
+            }
             (Pane::Explorer, _) if matches!(self.tree_items().get(self.tree_sel), Some(Item::Obj(_))) => &[
                 ("enter", "preview"),
                 ("l", "expand"),
@@ -4294,50 +4524,71 @@ impl App {
             f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block), area);
             return;
         }
+        let folders = self.conn_folders();
+        let selected = self.selected_conns();
+        // Everything under a connection is indented by its folder depth.
+        let mut depth = 0;
         let items: Vec<Line> = self
             .tree_items()
             .into_iter()
-            .map(|it| match it {
-                Item::Conn(i) => {
-                    let active = self.active == Some(i);
-                    let icon = if active { if self.expanded { "▾ ● " } else { "▸ ● " } } else { "  ○ " };
-                    let style = if active { Style::new().fg(theme::get().ok).bold() } else { Style::new() };
-                    Line::from(vec![Span::styled(icon, style), Span::styled(self.conns[i].name.clone(), style)])
-                }
-                Item::Databases => {
-                    let arrow = if self.databases_open { "▾" } else { "▸" };
-                    Line::from(vec![
-                        format!("  {arrow} Databases").fg(theme::get().warn),
-                        format!(" {} · {}", self.databases.0.len(), self.databases.1).fg(theme::get().muted),
-                    ])
-                }
-                Item::Database(d) => {
-                    let name = &self.databases.0[d];
-                    if *name == self.databases.1 { Line::from(format!("    ● {name}")).fg(theme::get().ok) } else { Line::from(format!("    · {name}")) }
-                }
-                Item::Folder(k) => {
-                    let n = self.objects.iter().filter(|o| o.kind == k).count();
-                    let arrow = if self.open_folders.contains(&k) || !self.tree_filter.is_empty() { "▾" } else { "▸" };
-                    Line::from(vec![format!("  {arrow} {}", k.folder()).fg(theme::get().warn), format!(" {n}").fg(theme::get().muted)])
-                }
-                Item::Obj(t) => {
-                    let n = &self.objects[t];
-                    let arrow = match (n.kind.is_relation(), n.columns.is_some()) {
-                        (false, _) => "·",
-                        (true, true) => "▾",
-                        (true, false) => "▸",
-                    };
-                    let name = if matches!(n.schema.as_str(), "main" | "public" | "dbo") { n.name.clone() } else { format!("{}.{}", n.schema, n.name) };
-                    Line::from(format!("    {arrow} {name}"))
-                }
-                Item::Column(t, c) => {
-                    let (name, ty) = &self.objects[t].columns.as_ref().unwrap()[c];
-                    let mut line = Line::from(format!("        {name} {ty}")).fg(theme::get().muted);
-                    if self.objects[t].pk.contains(name) {
-                        line.push_span(" pk".fg(theme::get().warn));
+            .map(|it| {
+                let mut line = match it {
+                    Item::ConnFolder(f) => {
+                        let path = &folders[f];
+                        depth = path.matches('/').count();
+                        let arrow = if self.closed_conn_folders.contains(path) { "▸" } else { "▾" };
+                        let name = path.rsplit('/').next().unwrap_or(path);
+                        let n = self.settings.folders.values().filter(|p| *p == path || p.starts_with(&format!("{path}/"))).count();
+                        Line::from(vec![format!("{arrow} {name}/").fg(theme::get().accent).bold(), format!(" {n}").fg(theme::get().muted)])
                     }
-                    line
-                }
+                    Item::Conn(i) => {
+                        let folder = self.folder_of(i);
+                        depth = if folder.is_empty() { 0 } else { folder.matches('/').count() + 1 };
+                        let active = self.active == Some(i);
+                        let icon = if active { if self.expanded { "▾ ● " } else { "▸ ● " } } else { "  ○ " };
+                        let mut style = if active { Style::new().fg(theme::get().ok).bold() } else { Style::new() };
+                        if selected.contains(&i) {
+                            style = style.bg(theme::get().key_bg).fg(theme::get().on_badge);
+                        }
+                        Line::from(vec![Span::styled(icon, style), Span::styled(self.conns[i].name.clone(), style)])
+                    }
+                    Item::Databases => {
+                        let arrow = if self.databases_open { "▾" } else { "▸" };
+                        Line::from(vec![
+                            format!("  {arrow} Databases").fg(theme::get().warn),
+                            format!(" {} · {}", self.databases.0.len(), self.databases.1).fg(theme::get().muted),
+                        ])
+                    }
+                    Item::Database(d) => {
+                        let name = &self.databases.0[d];
+                        if *name == self.databases.1 { Line::from(format!("    ● {name}")).fg(theme::get().ok) } else { Line::from(format!("    · {name}")) }
+                    }
+                    Item::Folder(k) => {
+                        let n = self.objects.iter().filter(|o| o.kind == k).count();
+                        let arrow = if self.open_folders.contains(&k) || !self.tree_filter.is_empty() { "▾" } else { "▸" };
+                        Line::from(vec![format!("  {arrow} {}", k.folder()).fg(theme::get().warn), format!(" {n}").fg(theme::get().muted)])
+                    }
+                    Item::Obj(t) => {
+                        let n = &self.objects[t];
+                        let arrow = match (n.kind.is_relation(), n.columns.is_some()) {
+                            (false, _) => "·",
+                            (true, true) => "▾",
+                            (true, false) => "▸",
+                        };
+                        let name = if matches!(n.schema.as_str(), "main" | "public" | "dbo") { n.name.clone() } else { format!("{}.{}", n.schema, n.name) };
+                        Line::from(format!("    {arrow} {name}"))
+                    }
+                    Item::Column(t, c) => {
+                        let (name, ty) = &self.objects[t].columns.as_ref().unwrap()[c];
+                        let mut line = Line::from(format!("        {name} {ty}")).fg(theme::get().muted);
+                        if self.objects[t].pk.contains(name) {
+                            line.push_span(" pk".fg(theme::get().warn));
+                        }
+                        line
+                    }
+                };
+                line.spans.insert(0, Span::raw("  ".repeat(depth)));
+                line
             })
             .collect();
         let hl = if focused { Style::new().reversed() } else { Style::new() };
@@ -5193,6 +5444,16 @@ pub fn table_text<'a>(headers: &'a [String], rows: impl Iterator<Item = &'a Vec<
     })
 }
 
+/// `a/b/c` -> `a/b`; a top-level folder's parent is "".
+fn parent_folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(p, _)| p)
+}
+
+/// A typed folder path without stray slashes and spaces: ` a//b/ ` -> `a/b`.
+fn normalize_folder(text: &str) -> String {
+    text.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+}
+
 /// (schema, table, column) of one key column: the side the rows are on, then the other side.
 type KeyEnd<'a> = (&'a str, &'a str, &'a str);
 
@@ -5306,6 +5567,13 @@ fn json_nodes(key: Option<String>, v: &serde_json::Value, depth: usize, out: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_paths() {
+        assert_eq!(normalize_folder(" work// prod / "), "work/prod");
+        assert_eq!(normalize_folder("  "), "");
+        assert_eq!((parent_folder("a/b/c"), parent_folder("a")), ("a/b", ""));
+    }
 
     #[test]
     fn json_tree_folds() {
