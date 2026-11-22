@@ -43,6 +43,8 @@ enum Op {
     Delete,
     Change,
     Yank,
+    /// `ys`: wraps what the motion covers in the char typed next.
+    Surround,
 }
 
 /// Multi-key sequences waiting for their next key.
@@ -61,6 +63,14 @@ enum Pending {
     /// f/F/t/T waiting for the target char, optionally under an operator.
     Find(char, Option<Op>),
     Replace,
+    /// `ys`/`S`: the editor's selection waits for the char to wrap it in.
+    Surround,
+    /// `ds` (false) or `cs` (true) waiting for the pair to remove.
+    Unwrap(bool),
+    /// `cs` + old pair, waiting for the new one.
+    Rewrap(char),
+    /// `,`: `f` starts a flash jump; any other key repeats the last f/t backwards, then acts.
+    Comma,
     /// `>` (true) or `<` waiting for its repeat.
     Indent(bool),
     ResultsY,
@@ -72,6 +82,21 @@ enum Pending {
 type Menu = (&'static str, &'static [(&'static str, &'static str)]);
 
 /// `space x` and `ye`: every DuckDB file format, plus Markdown written as text.
+/// `space k`: editor keys that are hard to remember, as (menu key, label, the keys it runs).
+const KEYS_GROUP: [(&str, &str, &str); 9] = [
+    ("w", "Surround word…  ysiw", "ysiw"),
+    ("l", "Surround line…  yss", "yss"),
+    ("d", "Delete surrounding…  ds", "ds"),
+    ("c", "Change surrounding…  cs", "cs"),
+    ("j", "Jump to a match…  ,f", ",f"),
+    ("/", "Search…  / then n N", "/"),
+    ("*", "Search word under cursor  *", "*"),
+    ("g", "Comment line  gcc", "gcc"),
+    ("h", "All editor keys", ""),
+];
+
+static KEYS_MENU: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| KEYS_GROUP.iter().map(|&(k, l, _)| (k, l)).collect());
+
 static EXPORT_MENU: LazyLock<Vec<(&'static str, &'static str)>> =
     LazyLock::new(|| db::FORMATS.iter().map(|f| (&*f.key.to_string().leak(), f.label)).chain([("m", "Markdown")]).collect());
 
@@ -92,6 +117,7 @@ impl Pending {
                     ("s", "+search"),
                     ("w", "+windows"),
                     ("x", "+export"),
+                    ("k", "+keys"),
                     ("u", "+ui"),
                     ("q", "+quit"),
                 ],
@@ -128,9 +154,11 @@ impl Pending {
             Pending::Group('q') => ("+quit", &[("q", "Quit")]),
             Pending::Group('u') => ("+ui", &[("C", "Colorscheme…"), ("t", "Table layout (next)"), ("v", "Toggle vim mode"), ("k", "Keymaps…")]),
             Pending::Group('x') => ("+export", EXPORT_MENU.as_slice()),
+            Pending::Group('k') => ("+keys", KEYS_MENU.as_slice()),
             Pending::Window => ("Window", &[("h", "Left"), ("j", "Down"), ("k", "Up"), ("l", "Right"), ("w", "Next"), ("o", "Maximize")]),
             Pending::G => ("g", &[("g", "First line"), ("c", "Comment…"), ("r", "Run query"), ("s", "Run statement at cursor")]),
             Pending::Gc => ("Comment", &[("c", "Toggle line comment")]),
+            Pending::Comma => (",", &[("f", "Jump to a match (flash)"), ("other", "Repeat f/t backwards")]),
             Pending::Op(_) => (
                 "Motion",
                 &[
@@ -661,6 +689,8 @@ struct App {
     editor_area: Rect,
     /// The editor's first visible (row, column), tracked like tui-textarea's own viewport, which isn't public.
     editor_top: (u16, u16),
+    /// `,f`: what's typed so far; matches on screen get letter labels to jump to.
+    flash: Option<String>,
     /// The line visual-line mode (V) started on; the selection always covers it whole.
     line_anchor: usize,
     mode: Mode,
@@ -1020,7 +1050,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("{  }", "Previous or next paragraph."),
             H::Key("f  t <char>", "Jump to the next <char> on the line (f) or just before it (t)."),
             H::Key("F  T <char>", "The same, backwards."),
-            H::Key(";  ,", "Repeat the last f/t/F/T, forwards or backwards."),
+            H::Key(";  ,", "Repeat the last f/t/F/T, forwards or backwards. , acts when you press the next key."),
+            H::Key(",f", "Jump: type a few letters, every match on screen gets a letter label, press one to go there. Enter takes the nearest, esc cancels."),
             H::Blank,
             H::Text("Edit (normal mode)"),
             H::Key("x  X", "Delete the character under or before the cursor."),
@@ -1044,6 +1075,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("diw  daw", "The word, or the word with the spaces after it. iW and aW too."),
             H::Key("di(  da(", "Inside or around ( ). ib, i[ and i{ (or iB) work too."),
             H::Key("di\"  di'  di`", "Inside or around quotes."),
+            H::Key("ysiw)  yss\"", "Surround a motion or text object (yss: the line) with a pair: ( [ { < or any char."),
+            H::Key("ds(  cs'\"", "Delete or change the surrounding pair."),
             H::Blank,
             H::Text("Visual mode"),
             H::Key("y", "Copy the selection."),
@@ -1051,6 +1084,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("c", "Change the selection."),
             H::Key(">  <", "Indent or unindent the selected lines."),
             H::Key("gc", "Comment or uncomment the selected lines."),
+            H::Key("S <char>", "Surround the selection with a pair."),
             H::Key("enter", "Run the selection."),
             H::Key("esc  ctrl+c", "Leave visual mode. v and V switch between character and line selection, or leave."),
             H::Blank,
@@ -1250,6 +1284,17 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("space x n", "NDJSON, one JSON object per line."),
             H::Key("space x x", "Excel."),
             H::Key("space x m", "Markdown table."),
+            H::Blank,
+            H::Text("+keys: editor shortcuts, for when you don't remember them. Each runs in the query editor."),
+            H::Key("space k w", "Surround the word under the cursor, then press the pair: ' \" ( [ {. Same as ysiw."),
+            H::Key("space k l", "Surround the line. Same as yss."),
+            H::Key("space k d", "Delete the pair around the cursor, then press which: ' \" (. Same as ds."),
+            H::Key("space k c", "Change the pair around the cursor: press the old one, then the new one. Same as cs."),
+            H::Key("space k j", "Jump: type a few letters, then the label on the match you want. Same as ,f."),
+            H::Key("space k /", "Search the editor; n and N go to the next and previous match."),
+            H::Key("space k *", "Search for the word under the cursor."),
+            H::Key("space k g", "Comment or uncomment the line. Same as gcc."),
+            H::Key("space k h", "Open the query editor help page with every editor key."),
             H::Blank,
             H::Text("+ui"),
             H::Key("space u C", "Pick a colorscheme, with a live preview."),
@@ -1542,6 +1587,7 @@ impl App {
             editor: TextArea::default(),
             editor_area: Rect::default(),
             editor_top: (0, 0),
+            flash: None,
             line_anchor: 0,
             mode: Mode::Normal,
             doc_name: None,
@@ -2130,6 +2176,7 @@ impl App {
         if !self.tree_filtering
             && !self.res_filtering
             && self.pending.is_none()
+            && self.flash.is_none()
             && let Some(keys) = self.keymap.lookup(self.key_context(), &key).map(<[KeyEvent]>::to_vec)
         {
             return keys.into_iter().for_each(|k| self.on_builtin_key(k));
@@ -2164,6 +2211,9 @@ impl App {
         if let Some(p) = self.pending.take() {
             return self.on_pending(p, key);
         }
+        if self.flash.is_some() {
+            return self.on_flash(key);
+        }
         // LazyVim window moves; insert mode keeps ctrl keys for editing, like vim.
         if ctrl && self.mode != Mode::Insert {
             match key.code {
@@ -2184,6 +2234,7 @@ impl App {
 
     fn focus(&mut self, pane: Pane) {
         if self.pane == Pane::Query && pane != Pane::Query {
+            self.flash = None;
             self.editor.cancel_selection();
             self.mode = Mode::Normal;
             self.completion = None;
@@ -2251,8 +2302,12 @@ impl App {
     fn on_pending(&mut self, p: Pending, key: KeyEvent) {
         let c = match key.code {
             KeyCode::Char(c) => c,
-            KeyCode::Esc => return,
-            _ => return,
+            _ => {
+                if p == Pending::Surround && self.mode == Mode::Normal {
+                    self.editor.cancel_selection();
+                }
+                return;
+            }
         };
         match p {
             Pending::Leader => match c {
@@ -2264,7 +2319,7 @@ impl App {
                 }
                 '?' => self.popup = Some(Popup::Help { section: 0, scroll: 0 }),
                 'o' => self.edit_external = true,
-                'f' | 'c' | 'd' | 's' | 'w' | 'x' | 'u' | 'q' => self.pending = Some(Pending::Group(c)),
+                'f' | 'c' | 'd' | 's' | 'w' | 'x' | 'k' | 'u' | 'q' => self.pending = Some(Pending::Group(c)),
                 _ => {}
             },
             Pending::Group(g) => match (g, c) {
@@ -2294,6 +2349,12 @@ impl App {
                 ('d', 'r') => self.refresh(),
                 ('d', 'i') if self.can_import() => self.popup = Some(Popup::ImportPath(input(""))),
                 ('x', _) => self.open_export(c),
+                ('k', 'h') => self.popup = Some(Popup::Help { section: 3, scroll: 0 }),
+                ('k', _) => {
+                    let Some(&(_, _, keys)) = KEYS_GROUP.iter().find(|g| g.0.starts_with(c)) else { return };
+                    self.focus(Pane::Query);
+                    crate::keymap::parse(keys).unwrap().into_iter().for_each(|k| self.on_builtin_key(k));
+                }
                 ('s', 'h') => self.popup = Some(Popup::Help { section: 0, scroll: 0 }),
                 ('s', 'k') => self.popup = Some(Popup::Help { section: 6, scroll: 0 }),
                 ('s', 'r') => {
@@ -2328,32 +2389,28 @@ impl App {
             Pending::Gc => {}
             Pending::Op(op) => self.on_operator(op, key),
             Pending::Object(op, around) => {
-                let (row, col) = self.editor.cursor();
-                let lines = self.editor.lines();
-                // Brackets may span lines, so they search the whole buffer; words and quotes stay on the line, as in vim.
-                let (text, first_row) = if matches!(c, '(' | ')' | 'b' | '[' | ']' | '{' | '}' | 'B') {
-                    (lines.join("\n").chars().collect::<Vec<char>>(), 0)
-                } else {
-                    (lines[row].chars().collect(), row)
-                };
-                let start: usize = lines[first_row..row].iter().map(|l| l.chars().count() + 1).sum();
-                // A char offset into `text` as (row, col).
-                let pos = |mut at: usize| {
-                    let mut r = first_row;
-                    while r + 1 < lines.len() && at > lines[r].chars().count() {
-                        at -= lines[r].chars().count() + 1;
-                        r += 1;
-                    }
-                    (r as u16, at as u16)
-                };
-                if let Some((s, e)) = text_object(&text, start + col, c, around) {
-                    let (s, e) = (pos(s), pos(e));
+                if let Some((s, e)) = self.object_range(c, around) {
                     self.editor.move_cursor(CursorMove::Jump(s.0, s.1));
                     self.editor.start_selection();
                     self.editor.move_cursor(CursorMove::Jump(e.0, e.1));
                     self.apply_op(op);
                 }
             }
+            Pending::Surround => {
+                let Some(((r1, c1), (r2, mut c2))) = self.editor.selection_range() else { return };
+                // Vim's v selection includes the char under the cursor; the editor's ends before it.
+                if self.mode == Mode::Visual {
+                    c2 = (c2 + 1).min(self.editor.lines()[r2].chars().count());
+                }
+                self.editor.cancel_selection();
+                rewrite_lines(&mut self.editor, |l| surround(l, (r1, c1), (r2, c2), false, Some(surround_pair(c))));
+                self.replaced = Some(self.editor.lines().to_vec());
+                self.editor.move_cursor(CursorMove::Jump(r1 as u16, c1 as u16));
+                self.mode = Mode::Normal;
+            }
+            Pending::Unwrap(true) => self.pending = Some(Pending::Rewrap(c)),
+            Pending::Unwrap(false) => self.rewrap(c, None),
+            Pending::Rewrap(old) => self.rewrap(old, Some(surround_pair(c))),
             Pending::Find(kind, op) => {
                 self.last_find = Some((kind, c));
                 self.find(kind, c, op);
@@ -2366,6 +2423,16 @@ impl App {
                     e.insert_char(c);
                     e.move_cursor(CursorMove::Back);
                 }
+            }
+            Pending::Comma if c == 'f' => {
+                self.flash = Some(String::new());
+                self.status = Ok("jump to: type a few letters, then a label".into());
+            }
+            Pending::Comma => {
+                if let Some((kind, ch)) = self.last_find {
+                    self.find(flip_find(kind), ch, None);
+                }
+                self.on_builtin_key(key);
             }
             Pending::Indent(right) if c == if right { '>' } else { '<' } => {
                 let row = self.editor.cursor().0;
@@ -3382,6 +3449,38 @@ impl App {
         self.apply_op(op);
     }
 
+    /// Ends of the text object `c` (around or inner) at the cursor, as (row, col), the end exclusive.
+    fn object_range(&self, c: char, around: bool) -> Option<((u16, u16), (u16, u16))> {
+        let (row, col) = self.editor.cursor();
+        let lines = self.editor.lines();
+        // Brackets may span lines, so they search the whole buffer; words and quotes stay on the line, as in vim.
+        let (text, first_row) = if matches!(c, '(' | ')' | 'b' | '[' | ']' | '{' | '}' | 'B') {
+            (lines.join("\n").chars().collect::<Vec<char>>(), 0)
+        } else {
+            (lines[row].chars().collect(), row)
+        };
+        let start: usize = lines[first_row..row].iter().map(|l| l.chars().count() + 1).sum();
+        // A char offset into `text` as (row, col).
+        let pos = |mut at: usize| {
+            let mut r = first_row;
+            while r + 1 < lines.len() && at > lines[r].chars().count() {
+                at -= lines[r].chars().count() + 1;
+                r += 1;
+            }
+            (r as u16, at as u16)
+        };
+        text_object(&text, start + col, c, around).map(|(s, e)| (pos(s), pos(e)))
+    }
+
+    /// `ds` (new = None) or `cs`: removes the pair `old` around the cursor, putting `new` in its place.
+    fn rewrap(&mut self, old: char, new: Option<(char, char)>) {
+        let Some((s, e)) = self.object_range(old, true) else { return };
+        let (s, e) = ((s.0 as usize, s.1 as usize), (e.0 as usize, e.1 as usize));
+        rewrite_lines(&mut self.editor, |l| surround(l, s, e, true, new));
+        self.replaced = Some(self.editor.lines().to_vec());
+        self.editor.move_cursor(CursorMove::Jump(s.0 as u16, s.1 as u16));
+    }
+
     fn apply_op(&mut self, op: Op) {
         let e = &mut self.editor;
         match op {
@@ -3390,6 +3489,7 @@ impl App {
                 e.cut();
                 self.mode = Mode::Insert;
             }
+            Op::Surround => self.pending = Some(Pending::Surround),
             Op::Yank => {
                 let start = e.selection_range().map(|(s, _)| s);
                 e.copy();
@@ -3408,8 +3508,10 @@ impl App {
         let e = &mut self.editor;
         let last_row = e.lines().len() - 1;
         match c {
-            _ if c == ['d', 'c', 'y'][op as usize] => {
-                if op == Op::Change {
+            's' if op == Op::Yank => self.pending = Some(Pending::Op(Op::Surround)),
+            's' if op != Op::Surround => self.pending = Some(Pending::Unwrap(op == Op::Change)),
+            _ if c == ['d', 'c', 'y', 's'][op as usize] => {
+                if matches!(op, Op::Change | Op::Surround) {
                     first_non_blank(e);
                     e.start_selection();
                     e.move_cursor(CursorMove::End);
@@ -3467,6 +3569,10 @@ impl App {
                 KeyCode::Char('z') => self.undo(),
                 _ => return false,
             }
+            return true;
+        }
+        if key.code == KeyCode::Char(',') {
+            self.pending = Some(Pending::Comma);
             return true;
         }
         if self.motion(key) {
@@ -3607,6 +3713,10 @@ impl App {
             return true;
         }
         let line = self.mode == Mode::VisualLine;
+        if key.code == KeyCode::Char(',') {
+            self.pending = Some(Pending::Comma);
+            return true;
+        }
         if self.motion(key) {
             if line {
                 self.select_lines();
@@ -3639,6 +3749,10 @@ impl App {
             }
             KeyCode::Char('g') => {
                 self.pending = Some(Pending::G);
+                return true;
+            }
+            KeyCode::Char('S') => {
+                self.pending = Some(Pending::Surround);
                 return true;
             }
             KeyCode::Enter => {
@@ -3901,7 +4015,8 @@ impl App {
         if let Some(inp) = self.popup.as_mut().and_then(Popup::input_mut) {
             inp.insert_str(text.replace(['\r', '\n'], ""));
         } else if self.popup.is_none() && self.pane == Pane::Query && self.mode == Mode::Insert {
-            self.editor.insert_str(text);
+            // Terminals often paste line breaks as \r, which the editor would keep inside one line.
+            self.editor.insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
         } else {
             self.import_files(&text);
         }
@@ -4636,10 +4751,26 @@ impl App {
         self.draw_completion(f);
         self.draw_status(f, status);
         self.draw_footer(f, footer);
-        if let Some(menu) = self.pending.and_then(Pending::menu) {
-            draw_menu(f, main, menu);
+        if let Some((title, items)) = self.pending.and_then(Pending::menu) {
+            let labels: Vec<String> = items.iter().map(|&(k, l)| self.menu_label(k, l)).collect();
+            let items: Vec<(&str, &str)> = items.iter().zip(&labels).map(|(&(k, _), l)| (k, l.as_str())).collect();
+            draw_menu(f, main, (title, &items));
         }
         self.draw_popup(f, main);
+        scrub_controls(f.buffer_mut());
+    }
+
+    /// A which-key label, with your own key in front of the built-in one when you've mapped one to it in `space k`.
+    fn menu_label(&self, key: &str, label: &str) -> String {
+        let keys = match self.pending {
+            Some(Pending::Group('k')) => KEYS_GROUP.iter().find(|g| g.0 == key).map_or("", |g| g.2),
+            _ => "",
+        };
+        let mine = ["normal", "global"].iter().find_map(|c| self.keymap.file.get(*c)?.iter().find(|(_, rhs)| !keys.is_empty() && *rhs == keys));
+        match mine {
+            Some((lhs, _)) => label.replacen("  ", &format!("  {lhs} · "), 1),
+            None => label.to_string(),
+        }
     }
 
     fn draw_status(&self, f: &mut Frame, area: Rect) {
@@ -4855,6 +4986,64 @@ impl App {
         let (row, col) = self.editor.cursor();
         let inner = Block::bordered().inner(area);
         self.editor_top = (next_scroll_top(self.editor_top.0, row as u16, inner.height), next_scroll_top(self.editor_top.1, col as u16, inner.width));
+        let style = Style::new().fg(theme::get().warn).add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        for ((r, c), label) in self.flash_targets() {
+            let at = (inner.x + c as u16 - self.editor_top.1, inner.y + r as u16 - self.editor_top.0);
+            if let Some(cell) = f.buffer_mut().cell_mut(at) {
+                cell.set_char(label).set_style(style);
+            }
+        }
+    }
+
+    /// The flash matches on screen, nearest the cursor first, each with its label. Letters that could
+    /// continue a match aren't labels, so typing more of the word keeps narrowing.
+    fn flash_targets(&self) -> Vec<((usize, usize), char)> {
+        let Some(pat) = self.flash.as_deref().filter(|p| !p.is_empty()) else { return vec![] };
+        let low = |s: &str| s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
+        let pat = low(pat);
+        let inner = Block::bordered().inner(self.editor_area);
+        let (top, left) = (self.editor_top.0 as usize, self.editor_top.1 as usize);
+        let (mut hits, mut next) = (vec![], BTreeSet::new());
+        for (r, line) in self.editor.lines().iter().enumerate().skip(top).take(inner.height as usize) {
+            let l = low(line);
+            for c in (0..l.len()).filter(|&c| l[c..].starts_with(&pat)) {
+                next.extend(l.get(c + pat.len()).copied());
+                if (left..left + inner.width as usize).contains(&c) {
+                    hits.push((r, c));
+                }
+            }
+        }
+        let (cr, cc) = self.editor.cursor();
+        hits.sort_by_key(|&(r, c)| (r.abs_diff(cr), c.abs_diff(cc)));
+        hits.into_iter().zip("asdfghjklqwertyuiopzxcvbnm".chars().filter(|l| !next.contains(l))).collect()
+    }
+
+    fn on_flash(&mut self, key: KeyEvent) {
+        let targets = self.flash_targets();
+        let to = match key.code {
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => match targets.iter().find(|t| t.1 == c) {
+                Some(&(at, _)) => Some(at),
+                None => {
+                    self.flash.as_mut().unwrap().push(c);
+                    self.status = Ok(format!("jump to: {}", self.flash.as_ref().unwrap()));
+                    return;
+                }
+            },
+            KeyCode::Backspace => {
+                self.flash.as_mut().unwrap().pop();
+                return;
+            }
+            KeyCode::Enter => targets.first().map(|t| t.0),
+            _ => None,
+        };
+        self.flash = None;
+        self.status = Ok(String::new());
+        if let Some((r, c)) = to {
+            self.editor.move_cursor(CursorMove::Jump(r as u16, c as u16));
+            if self.mode == Mode::VisualLine {
+                self.select_lines();
+            }
+        }
     }
 
     fn draw_completion(&self, f: &mut Frame) {
@@ -5597,7 +5786,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-fn draw_menu(f: &mut Frame, area: Rect, (title, items): Menu) {
+fn draw_menu(f: &mut Frame, area: Rect, (title, items): (&str, &[(&str, &str)])) {
     // Each row is " {key:>5} → {label}" plus the two borders.
     let w = items.iter().map(|(k, l)| k.chars().count().max(5) + 4 + l.chars().count()).max().unwrap_or(20).max(24) as u16 + 2;
     let h = items.len() as u16 + 2;
@@ -5720,6 +5909,34 @@ fn rewrite_lines(e: &mut TextArea<'static>, f: impl FnOnce(&mut Vec<String>)) {
     e.move_cursor(CursorMove::Jump(row as u16, col as u16));
 }
 
+/// The open and close chars `c` stands for when surrounding; any other char wraps both sides.
+fn surround_pair(c: char) -> (char, char) {
+    match c {
+        '(' | ')' | 'b' => ('(', ')'),
+        '[' | ']' => ('[', ']'),
+        '{' | '}' | 'B' => ('{', '}'),
+        '<' | '>' => ('<', '>'),
+        _ => (c, c),
+    }
+}
+
+/// Puts `new` around the char range [s, e), or with `old` first removes the chars at s and e - 1.
+fn surround(lines: &mut [String], s: (usize, usize), e: (usize, usize), old: bool, new: Option<(char, char)>) {
+    let mut at = |(r, c): (usize, usize), ch: Option<char>| {
+        let mut l: Vec<char> = lines[r].chars().collect();
+        if old {
+            l.remove(c);
+        }
+        if let Some(ch) = ch {
+            l.insert(c, ch);
+        }
+        lines[r] = l.into_iter().collect();
+    };
+    // The end first, so s stays put.
+    at(if old { (e.0, e.1 - 1) } else { e }, new.map(|p| p.1));
+    at(s, new.map(|p| p.0));
+}
+
 fn toggle_comment(lines: &mut [String]) {
     let filled = |l: &&mut String| !l.trim().is_empty();
     let commented = lines.iter_mut().filter(filled).all(|l| l.trim_start().starts_with("--"));
@@ -5822,8 +6039,11 @@ fn text_object(line: &[char], col: usize, obj: char, around: bool) -> Option<(us
             Some((s, e))
         }
         '"' | '\'' | '`' => {
-            let s = (0..=col).rev().find(|&i| line[i] == obj)?;
-            let e = (s + 1..line.len()).find(|&i| line[i] == obj)?;
+            // Like vim: quotes pair up from the line start, and a cursor before any pair takes the next one.
+            let q: Vec<usize> = (0..line.len()).filter(|&i| line[i] == obj).collect();
+            let n = q.iter().take_while(|&&i| i < col).count();
+            let k = if q.get(n) == Some(&col) || n % 2 == 0 { n - n % 2 } else { n - 1 };
+            let (s, e) = (*q.get(k)?, *q.get(k + 1)?);
             Some(if around { (s, e + 1) } else { (s + 1, e) })
         }
         '(' | ')' | 'b' => pair('(', ')'),
@@ -5888,6 +6108,16 @@ fn base_style() -> Style {
 fn clear(f: &mut Frame, r: Rect) {
     f.render_widget(Clear, r);
     f.render_widget(Block::new().style(base_style()), r);
+}
+
+/// ratatui counts \r, \t etc. as one column and writes them raw, so the terminal moves its cursor
+/// and leaves stray text over other panes. Whatever text they came from, show them as spaces.
+fn scrub_controls(buf: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buf.content {
+        if cell.symbol().contains(char::is_control) {
+            cell.set_symbol(" ");
+        }
+    }
 }
 
 fn border(focused: bool) -> Style {
@@ -6493,6 +6723,88 @@ mod tests {
     }
 
     #[test]
+    fn leader_keys_group_runs_editor_keys() {
+        let mut app = App::new(vec![]);
+        app.focus(Pane::Results);
+        app.editor_area = Rect::new(0, 0, 80, 20);
+        app.set_query("select test");
+        app.mode = Mode::Normal;
+        app.editor.move_cursor(CursorMove::Jump(0, 8));
+        press(&mut app, " kw'");
+        assert_eq!(app.editor.lines(), ["select 'test'"]);
+        press(&mut app, " kd'");
+        assert_eq!(app.editor.lines(), ["select test"]);
+        press(&mut app, " kjsel");
+        assert!(app.flash.is_some());
+        // Your own mapping shows next to the built-in keys.
+        let file = [("normal".to_string(), [("s".to_string(), "ysiw".to_string())].into())].into();
+        app.keymap = crate::keymap::Keymap::from_file(file).0;
+        app.pending = Some(Pending::Group('k'));
+        assert_eq!(app.menu_label("w", "Surround word…  ysiw"), "Surround word…  s · ysiw");
+        assert_eq!(app.menu_label("j", "Jump to a match…  ,f"), "Jump to a match…  ,f");
+        app.pending = None;
+        // Every entry's keys parse.
+        assert!(KEYS_GROUP.iter().all(|g| g.2.is_empty() || crate::keymap::parse(g.2).is_ok()));
+    }
+
+    #[test]
+    fn flash_jump_with_labels() {
+        let mut app = App::new(vec![]);
+        app.focus(Pane::Query);
+        app.editor_area = Rect::new(0, 0, 80, 20);
+        app.set_query("x foo y Foo z foo\nfood");
+        app.mode = Mode::Normal;
+        press(&mut app, "gg0,ffoo");
+        // Nearest first; d is no label because "food" goes on with it.
+        assert_eq!(app.flash_targets(), [((0, 2), 'a'), ((0, 8), 's'), ((0, 14), 'f'), ((1, 0), 'g')]);
+        press(&mut app, "s");
+        assert_eq!((app.editor.cursor(), app.flash.is_none()), ((0, 8), true));
+        press(&mut app, ",ffood");
+        assert_eq!(app.flash_targets(), [((1, 0), 'a')]);
+        press(&mut app, "<Esc>");
+        assert_eq!((app.editor.cursor(), app.flash.is_none()), ((0, 8), true));
+        // , alone still repeats f/t backwards, then the next key acts.
+        app.set_query("a,b,c");
+        press(&mut app, "0f,;,l");
+        assert_eq!(app.editor.cursor(), (0, 2));
+    }
+
+    #[test]
+    fn surround_like_vim_surround() {
+        let mut app = App::new(vec![]);
+        app.focus(Pane::Query);
+        let run = |app: &mut App, text: &str, keys: &str| {
+            app.set_query(text);
+            app.mode = Mode::Normal;
+            press(app, "gg0");
+            press(app, keys);
+            app.editor.lines().join("\n")
+        };
+        assert_eq!(run(&mut app, "select id", "wysiw)"), "select (id)");
+        assert_eq!(run(&mut app, "select id", "yss\""), "\"select id\"");
+        assert_eq!(run(&mut app, "count(x)", "fxds("), "countx");
+        assert_eq!(run(&mut app, "a 'b c'", "fbds'"), "a b c");
+        assert_eq!(run(&mut app, "a (b c)", "fbcs(\""), "a \"b c\"");
+        assert_eq!(run(&mut app, "a 'b c'", "fbcs'\""), "a \"b c\"");
+        // From before the quotes, or on either quote, as in vim.
+        assert_eq!(run(&mut app, "x = 'b' and 'c'", "ds'"), "x = b and 'c'");
+        assert_eq!(run(&mut app, "x = 'b' and 'c'", "f'ds'"), "x = b and 'c'");
+        assert_eq!(run(&mut app, "x = 'b' and 'c'", "f';ds'"), "x = b and 'c'");
+        assert_eq!(run(&mut app, "x = 'b' and 'c'", "fads'"), "x = 'b' and c");
+        assert_eq!(run(&mut app, "x = 'b'", "ci'z"), "x = 'z'");
+        assert_eq!(run(&mut app, "f(\n  x\n)", "jcs(["), "f[\n  x\n]");
+        assert_eq!(run(&mut app, "abc def", "veS]"), "[abc] def");
+        assert_eq!(app.mode, Mode::Normal);
+        press(&mut app, "u");
+        assert_eq!(app.editor.lines().join(""), "abc def");
+        // A one-key mapping to ysiw still waits for the pair char.
+        let file = [("normal".to_string(), [("s".to_string(), "ysiw".to_string())].into())].into();
+        app.keymap = crate::keymap::Keymap::from_file(file).0;
+        assert_eq!(run(&mut app, "test", "s'"), "'test'");
+        assert_eq!(run(&mut app, "ab cd ef gh", "veeeS'"), "'ab cd ef' gh");
+    }
+
+    #[test]
     fn live_templates_and_postfix_like_datagrip() {
         let mut app = App::new(vec![("m".into(), ":memory:".into())]);
         app.connect(0);
@@ -6657,6 +6969,23 @@ mod tests {
         app.on_paste("items\tid\tnvarchar(100)".into());
         let Some(Popup::TableForm(form)) = &app.popup else { panic!("form closed") };
         assert_eq!((form.table.as_str(), form.cols[0].name.as_str(), form.cols[0].ty.as_str()), ("items", "id", "nvarchar(100)"));
+    }
+
+    #[test]
+    fn pasted_carriage_returns_split_lines() {
+        let mut app = App::new(vec![]);
+        (app.pane, app.mode) = (Pane::Query, Mode::Insert);
+        app.on_paste("with r as (\r  select 1\r\n)\rselect * from r".into());
+        assert_eq!(app.editor.lines(), ["with r as (", "  select 1", ")", "select * from r"]);
+    }
+
+    #[test]
+    fn control_chars_never_reach_the_terminal() {
+        let mut app = App::new(vec![]);
+        app.editor = TextArea::new(vec!["select 1\rfrom\tx".into()]);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(!term.backend().buffer().content.iter().any(|c| c.symbol().contains(char::is_control)));
     }
 
     #[test]
