@@ -43,7 +43,7 @@ fn json_body(res: Response) -> Result<Value> {
 
 fn cell(v: &Value) -> String {
     match v {
-        Value::Null => "NULL".into(),
+        Value::Null => super::NULL.into(),
         Value::String(s) => s.clone(),
         v => v.to_string(),
     }
@@ -461,7 +461,7 @@ impl Remote for Turso {
                     .into_iter()
                     .flatten()
                     .map(|c| match c["type"].as_str() {
-                        Some("null") => "NULL".into(),
+                        Some("null") => super::NULL.into(),
                         Some("blob") => format!("<{} bytes>", str_at(c, "/base64").len() * 3 / 4),
                         _ => cell(&c["value"]),
                     })
@@ -1110,7 +1110,7 @@ mod tests {
         assert_eq!(bq_cell(&json!({"f": [{"v": "a"}, {"v": null}]}), "record"), r#"["a",null]"#);
         assert_eq!(snowflake_cell(&json!("19723"), "date"), "2024-01-01");
         assert_eq!(snowflake_cell(&json!("1700000000.5 1500"), "timestamp_tz"), "2023-11-14 23:13:20.500 +01:00");
-        assert_eq!(snowflake_cell(&json!(null), "date"), "NULL");
+        assert_eq!(snowflake_cell(&json!(null), "date"), crate::db::NULL);
     }
 
     /// Needs local servers on the ports below, e.g.
@@ -1132,7 +1132,7 @@ mod tests {
             db.query(create).unwrap();
             db.query("INSERT INTO sqlterm_t VALUES (1, 'a'), (2, NULL)").unwrap();
             let t = db.query("SELECT id, name FROM sqlterm_t ORDER BY id").unwrap();
-            assert_eq!(t.rows, [vec!["1", "a"], vec!["2", "NULL"]], "{url}");
+            assert_eq!(t.rows, [vec!["1", "a"], vec!["2", crate::db::NULL]], "{url}");
             let objs = db.objects().unwrap();
             let o = objs.iter().find(|o| o.name == "sqlterm_t").unwrap_or_else(|| panic!("{url}: no sqlterm_t"));
             assert_eq!(db.columns(&o.schema, "sqlterm_t").unwrap().len(), 2, "{url}");

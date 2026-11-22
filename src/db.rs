@@ -8,6 +8,15 @@ mod http;
 mod mysql;
 mod ssh;
 
+/// How a NULL cell is stored in a `Table`, so it can't be confused with the text 'NULL'.
+/// Text a value can't be: no database driver returns a lone NUL character as data in practice.
+pub const NULL: &str = "\u{0}";
+
+/// A cell as plain text, NULL spelled out: what copies, CSV and the CLI print.
+pub fn shown(v: &str) -> &str {
+    if v == NULL { "NULL" } else { v }
+}
+
 thread_local! {
     /// Rows a query keeps on this thread; the TUI's query thread sets it so a huge result can't exhaust memory.
     static ROW_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
@@ -123,7 +132,7 @@ pub fn infer_type<'a>(values: impl Iterator<Item = &'a str>) -> &'static str {
         let b = v.as_bytes();
         ymd(v) && b.len() >= 16 && matches!(b[10], b' ' | b'T') && b[11..13].iter().chain(&b[14..16]).all(u8::is_ascii_digit) && b[13] == b':'
     }
-    let vals: Vec<&str> = values.filter(|v| *v != "NULL").take(1000).collect();
+    let vals: Vec<&str> = values.filter(|v| *v != NULL).take(1000).collect();
     let all = |f: fn(&str) -> bool| vals.iter().all(|v| f(v));
     if vals.is_empty() {
         ""
@@ -254,7 +263,7 @@ fn standard_ddl(op: &Ddl, q: char) -> Result<String> {
 /// The first cell of a one-value query, as the DDL text of an object.
 fn ddl_text(t: Table) -> Result<String> {
     match t.rows.into_iter().next().and_then(|r| r.into_iter().next()) {
-        Some(sql) if sql != "NULL" => Ok(sql),
+        Some(sql) if sql != NULL => Ok(sql),
         _ => bail!("no DDL found"),
     }
 }
@@ -456,7 +465,7 @@ pub trait Db: Send {
             .rows
             .into_iter()
             .map(|r| {
-                let mut r = r.into_iter().map(|v| if v == "NULL" { String::new() } else { v });
+                let mut r = r.into_iter().map(|v| if v == NULL { String::new() } else { v });
                 let mut next = || r.next().unwrap_or_default();
                 ForeignKey { name: next(), schema: next(), table: next(), column: next(), ref_schema: next(), ref_table: next(), ref_column: next() }
             })
@@ -714,7 +723,7 @@ pub fn export<'a>(table: &Table, kinds: &[(String, ValueKind)], rows: impl Itera
     let mut n = 0;
     let mut app = conn.appender("staging")?;
     for row in rows {
-        app.append_row(duckdb::appender_params_from_iter(row.iter().map(|v| (v != "NULL").then_some(v.as_str()))))?;
+        app.append_row(duckdb::appender_params_from_iter(row.iter().map(|v| (v != NULL).then_some(v.as_str()))))?;
         n += 1;
     }
     app.flush()?;
@@ -966,7 +975,7 @@ impl Db for duckdb::Connection {
         let load = || -> Result<()> {
             let mut app = self.appender(table)?;
             for r in rows {
-                app.append_row(duckdb::appender_params_from_iter(r.iter().map(|v| (v != "NULL").then_some(v.as_str()))))?;
+                app.append_row(duckdb::appender_params_from_iter(r.iter().map(|v| (v != NULL).then_some(v.as_str()))))?;
             }
             Ok(app.flush()?)
         };
@@ -1075,7 +1084,7 @@ impl Db for duckdb::Connection {
 fn fmt_duck(v: duckdb::types::Value) -> String {
     use duckdb::types::Value::*;
     match v {
-        Null => "NULL".into(),
+        Null => NULL.into(),
         Boolean(b) => b.to_string(),
         TinyInt(n) => n.to_string(),
         SmallInt(n) => n.to_string(),
@@ -1184,7 +1193,7 @@ impl Db for rusqlite::Connection {
 fn fmt_sqlite(v: rusqlite::types::ValueRef) -> String {
     use rusqlite::types::ValueRef::*;
     match v {
-        Null => "NULL".into(),
+        Null => NULL.into(),
         Integer(n) => n.to_string(),
         Real(n) => n.to_string(),
         Text(t) => String::from_utf8_lossy(t).into_owned(),
@@ -1281,7 +1290,7 @@ impl Db for Pg {
                     if i > 0 {
                         line.push('\t');
                     }
-                    if v == "NULL" {
+                    if v == NULL {
                         line.push_str("\\N");
                     } else {
                         for c in v.chars() {
@@ -1391,7 +1400,7 @@ impl Db for Pg {
                     let t =
                         table.get_or_insert_with(|| Table { headers: r.columns().iter().map(|c| c.name().to_string()).collect(), rows: vec![], types: vec![] });
                     if t.rows.len() < rows_to_keep() {
-                        t.rows.push((0..r.len()).map(|i| r.get(i).unwrap_or("NULL").to_string()).collect());
+                        t.rows.push((0..r.len()).map(|i| r.get(i).unwrap_or(NULL).to_string()).collect());
                     }
                 }
                 M::CommandComplete(n) if table.is_none() => table = Some(Table::status(format!("{n} rows affected"))),
@@ -1633,7 +1642,7 @@ impl Db for Mssql {
 fn mssql_value(v: &str, ty: &str) -> Option<tiberius::ColumnData<'static>> {
     use tiberius::{ColumnData as C, IntoSql};
     let ty = ty.to_uppercase();
-    let null = v == "NULL";
+    let null = v == NULL;
     let base = ty.split('(').next().unwrap_or("").trim();
     Some(match base {
         "INTEGER" | "INT" => C::I32(if null { None } else { Some(v.parse().ok()?) }),
@@ -1674,22 +1683,22 @@ fn fmt_mssql(d: &tiberius::ColumnData<'static>) -> String {
     fn conv<'a, T: FromSql<'a> + ToString>(d: &'a tiberius::ColumnData<'static>) -> std::string::String {
         match T::from_sql(d) {
             Ok(Some(v)) => v.to_string(),
-            Ok(None) => "NULL".into(),
+            Ok(None) => NULL.into(),
             Err(e) => format!("<{e}>"),
         }
     }
     match d {
-        U8(v) => v.map_or("NULL".into(), |n| n.to_string()),
-        I16(v) => v.map_or("NULL".into(), |n| n.to_string()),
-        I32(v) => v.map_or("NULL".into(), |n| n.to_string()),
-        I64(v) => v.map_or("NULL".into(), |n| n.to_string()),
-        F32(v) => v.map_or("NULL".into(), |n| n.to_string()),
-        F64(v) => v.map_or("NULL".into(), |n| n.to_string()),
-        Bit(v) => v.map_or("NULL".into(), |n| n.to_string()),
-        String(v) => v.as_deref().unwrap_or("NULL").to_string(),
-        Guid(v) => v.map_or("NULL".into(), |n| n.to_string()),
-        Numeric(v) => v.map_or("NULL".into(), |n| n.to_string()),
-        Binary(v) => v.as_ref().map_or("NULL".into(), |b| format!("<{} bytes>", b.len())),
+        U8(v) => v.map_or(NULL.into(), |n| n.to_string()),
+        I16(v) => v.map_or(NULL.into(), |n| n.to_string()),
+        I32(v) => v.map_or(NULL.into(), |n| n.to_string()),
+        I64(v) => v.map_or(NULL.into(), |n| n.to_string()),
+        F32(v) => v.map_or(NULL.into(), |n| n.to_string()),
+        F64(v) => v.map_or(NULL.into(), |n| n.to_string()),
+        Bit(v) => v.map_or(NULL.into(), |n| n.to_string()),
+        String(v) => v.as_deref().unwrap_or(NULL).to_string(),
+        Guid(v) => v.map_or(NULL.into(), |n| n.to_string()),
+        Numeric(v) => v.map_or(NULL.into(), |n| n.to_string()),
+        Binary(v) => v.as_ref().map_or(NULL.into(), |b| format!("<{} bytes>", b.len())),
         DateTime(_) | SmallDateTime(_) | DateTime2(_) => conv::<NaiveDateTime>(d),
         Date(_) => conv::<NaiveDate>(d),
         Time(_) => conv::<NaiveTime>(d),
@@ -1718,7 +1727,7 @@ mod tests {
         db.query("INSERT INTO t VALUES (1, 'a'), (2, NULL)").unwrap();
         let t = db.query("SELECT id, name FROM t ORDER BY id").unwrap();
         assert_eq!(t.headers, ["id", "name"]);
-        assert_eq!(t.rows, [["1", "a"], ["2", "NULL"]]);
+        assert_eq!(t.rows, [["1", "a"], ["2", NULL]]);
         db.query("CREATE VIEW v AS SELECT id FROM t").unwrap();
         db.query("CREATE TABLE p (a INTEGER, b INTEGER, c TEXT, PRIMARY KEY (b, a))").unwrap();
         let schema = &db.objects().unwrap()[0].schema.clone();
@@ -1932,14 +1941,14 @@ mod tests {
     #[test]
     fn infers_types() {
         let cases: [(&[&str], &str); 9] = [
-            (&["1", "-2", "NULL"], "integer"),
+            (&["1", "-2", NULL], "integer"),
             (&["1", "2.5"], "double"),
             (&["true", "f"], "boolean"),
             (&["2024-01-01 10:00:00", "2024-01-02T03:04"], "timestamp"),
-            (&["2024-01-01", "NULL"], "date"),
+            (&["2024-01-01", NULL], "date"),
             (&["2024-01-01", "2024-01-01 10:00"], "text"),
             (&["a", "1"], "text"),
-            (&["NULL"], ""),
+            (&[NULL], ""),
             (&[], ""),
         ];
         for (vals, want) in cases {
@@ -1985,7 +1994,7 @@ mod tests {
         let table = Table {
             headers: ["id", "price", "day", "note"].map(String::from).to_vec(),
             types: vec![String::new(); 4],
-            rows: [["1", "2.5", "2024-02-29", "a, \"quoted\" note"], ["2", "NULL", "2024-03-01", "plain"], ["3", "10", "NULL", "NULL"]]
+            rows: [["1", "2.5", "2024-02-29", "a, \"quoted\" note"], ["2", NULL, "2024-03-01", "plain"], ["3", "10", NULL, NULL]]
                 .map(|r| r.map(String::from).to_vec())
                 .to_vec(),
         };
@@ -2005,7 +2014,7 @@ mod tests {
             assert_eq!(t.headers, table.headers, "{}", fmt.ext);
             assert_eq!(t.rows.len(), 2, "{}", fmt.ext);
             assert_eq!(t.rows[0][3], "a, \"quoted\" note", "{}", fmt.ext);
-            assert_eq!(t.rows[1][1], "NULL", "{}", fmt.ext);
+            assert_eq!(t.rows[1][1], NULL, "{}", fmt.ext);
             if fmt.ext == "parquet" {
                 assert_eq!(t.types, ["bigint", "double", "date", "varchar"]);
                 assert_eq!(t.rows[0][..3], ["1", "2.5", "2024-02-29"]);
@@ -2053,6 +2062,15 @@ mod tests {
         assert_eq!(lite.ddl_sql(&cases[0].0).unwrap(), cases[0].1);
         assert!(lite.ddl_sql(&cases[6].0).is_err(), "SQLite can't change a column's type");
         assert!(lite.ddl_sql(&cases[7].0).is_err(), "SQLite can't rename a view");
+    }
+
+    #[test]
+    fn text_null_is_not_a_null() {
+        for url in ["duckdb://", "sqlite://"] {
+            let t = open(url).unwrap().query("SELECT 'NULL' AS a, NULL AS b").unwrap();
+            assert_eq!(t.rows, [["NULL", NULL]], "{url}");
+            assert_eq!((shown(&t.rows[0][0]), shown(&t.rows[0][1])), ("NULL", "NULL"));
+        }
     }
 
     #[test]
@@ -2218,7 +2236,7 @@ mod tests {
         assert_eq!(scaled("3", 0), Some(3));
         assert_eq!(scaled("1.234", 2), None, "more decimals than the column keeps: fall back, don't round");
         assert_eq!(scaled("abc", 2), None);
-        assert!(matches!(mssql_value("NULL", "INTEGER"), Some(tiberius::ColumnData::I32(None))));
+        assert!(matches!(mssql_value(NULL, "INTEGER"), Some(tiberius::ColumnData::I32(None))));
         assert!(mssql_value("x", "INTEGER").is_none());
         assert!(mssql_value("2024-01-02 03:04:05.5", "DATETIME2").is_some());
         assert!(mssql_value("2024-01-02 03:04:05+00", "DATETIMEOFFSET").is_some());

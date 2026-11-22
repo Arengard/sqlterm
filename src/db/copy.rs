@@ -115,9 +115,9 @@ fn render(ty: &Ty, d: Dialect, key: bool) -> String {
     }
 }
 
-/// One cell as a SQL literal in `d`. sqlterm's results carry NULL as the text NULL.
+/// One cell as a SQL literal in `d`.
 fn value(v: &str, ty: &Ty, d: Dialect) -> String {
-    if v == "NULL" {
+    if v == super::NULL {
         return "NULL".into();
     }
     match ty {
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(parse("tinyint(1)"), Ty::Bool);
         assert_eq!(parse("numeric(10,2)"), Ty::Decimal("10,2".into()));
         assert_eq!(parse("character varying(50)"), Ty::Str(Some(50)));
-        assert_eq!(value("NULL", &Ty::Int, Dialect::Postgres), "NULL");
+        assert_eq!(value(crate::db::NULL, &Ty::Int, Dialect::Postgres), "NULL");
         assert_eq!(value("true", &Ty::Bool, Dialect::SqlServer), "1");
         assert_eq!(value("1", &Ty::Bool, Dialect::Postgres), "TRUE");
         assert_eq!(value("O'Brien", &Ty::Str(None), Dialect::SqlServer), "N'O''Brien'");
@@ -303,7 +303,7 @@ mod tests {
                             && matches!(r[3].to_lowercase().as_str(), "true" | "t" | "1")
                             && r[4].starts_with("2024-01-02")
                             && r[5].eq_ignore_ascii_case("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
-                            && rows[1][1] == "NULL";
+                            && rows[1][1] == crate::db::NULL;
                         println!("{} {:>12} -> {:<12} {n} rows, pk {pk:?}, row 1 {r:?}", if ok { "ok  " } else { "FAIL" }, short(from), short(to));
                         if !ok {
                             failed.push(format!("{} -> {}", short(from), short(to)));

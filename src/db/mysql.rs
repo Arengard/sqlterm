@@ -91,7 +91,7 @@ fn type_name(c: &mysql::Column) -> &'static str {
 fn fmt_value(v: mysql::Value, binary: bool) -> String {
     use mysql::Value::*;
     match v {
-        NULL => "NULL".into(),
+        NULL => super::NULL.into(),
         // The text protocol sends every value as text.
         Bytes(b) if binary && std::str::from_utf8(&b).is_err() => format!("<{} bytes>", b.len()),
         Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
@@ -291,7 +291,7 @@ mod tests {
         db.query("INSERT INTO sqlterm_t VALUES (1, 'a', x'00ff', '2024-01-02 03:04:05'), (2, NULL, NULL, NULL)").unwrap();
         let t = db.query("SELECT * FROM sqlterm_t ORDER BY id").unwrap();
         assert_eq!(t.types, ["int", "varchar", "blob", "datetime"]);
-        assert_eq!(t.rows, [vec!["1", "a", "<2 bytes>", "2024-01-02 03:04:05"], vec!["2", "NULL", "NULL", "NULL"]]);
+        assert_eq!(t.rows, [vec!["1", "a", "<2 bytes>", "2024-01-02 03:04:05"], vec!["2", crate::db::NULL, crate::db::NULL, crate::db::NULL]]);
         let schema = db.query("SELECT DATABASE()").unwrap().rows[0][0].clone();
         assert_eq!(db.primary_key(&schema, "sqlterm_t").unwrap(), ["id"]);
         assert!(db.objects().unwrap().iter().any(|o| o.kind == Kind::Index && o.name == "sqlterm_t.PRIMARY"));

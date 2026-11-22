@@ -68,19 +68,8 @@ impl FlySqlite {
         Ok(db)
     }
 
-    fn died(&mut self) -> anyhow::Error {
-        _ = self.child.kill();
-        let err = self.stderr.lock().unwrap_or_else(|e| e.into_inner()).trim().to_string();
-        // fly's own chatter says nothing about the cause.
-        let noise = ["Connecting to", "A copy of this log", "Error: ssh shell: Process exited"];
-        let why: Vec<&str> = err.lines().map(str::trim).filter(|l| !l.is_empty() && !noise.iter().any(|n| l.starts_with(n))).take(3).collect();
-        anyhow::anyhow!("the session ended{}; reconnect to start a new one", if why.is_empty() { String::new() } else { format!(": {}", why.join("; ")) })
-    }
-}
-
-impl Remote for FlySqlite {
-    fn run(&mut self, sql: &str) -> Result<Table> {
-        self.n += 1;
+    /// Runs `sql` and the marker query after it; the output up to the marker, parsed.
+    fn exec(&mut self, sql: &str) -> Result<Table> {
         let marker = format!("<<sqlterm {} {}>>", self.nonce, self.n);
         // The lone ; ends a statement missing one; SQLite ignores the empty statement.
         if writeln!(self.stdin, "{sql}\n;\nSELECT '{marker}';").and_then(|()| self.stdin.flush()).is_err() {
@@ -102,6 +91,41 @@ impl Remote for FlySqlite {
         // Drop the marker's own header line.
         let text = text.strip_suffix(&format!("'''{marker}'''\n")).unwrap_or(&text);
         parse(text)
+    }
+
+    fn died(&mut self) -> anyhow::Error {
+        _ = self.child.kill();
+        let err = self.stderr.lock().unwrap_or_else(|e| e.into_inner()).trim().to_string();
+        // fly's own chatter says nothing about the cause.
+        let noise = ["Connecting to", "A copy of this log", "Error: ssh shell: Process exited"];
+        let why: Vec<&str> = err.lines().map(str::trim).filter(|l| !l.is_empty() && !noise.iter().any(|n| l.starts_with(n))).take(3).collect();
+        anyhow::anyhow!("the session ended{}; reconnect to start a new one", if why.is_empty() { String::new() } else { format!(": {}", why.join("; ")) })
+    }
+}
+
+impl Remote for FlySqlite {
+    fn run(&mut self, sql: &str) -> Result<Table> {
+        let table = self.exec(sql)?;
+        if table.headers != ["result"] || table.rows != [vec!["OK".to_string()]] {
+            return Ok(table);
+        }
+        // sqlite3 prints no header for a query with no rows; a temp view of it names the columns.
+        let stmts: Vec<String> = super::split_statements(sql).into_iter().map(|(_, s)| s).filter(|s| !s.trim().is_empty()).collect();
+        let [one] = stmts.as_slice() else { return Ok(table) };
+        let word = one.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
+        if !["select", "with", "values"].contains(&word.as_str()) {
+            return Ok(table);
+        }
+        let view = format!("sqlterm_cols_{}", self.nonce);
+        let one = one.trim().trim_end_matches(';');
+        let cols = self.exec(&format!("CREATE TEMP VIEW \"{view}\" AS {one};\nSELECT name FROM pragma_table_info('{view}');\nDROP VIEW temp.\"{view}\";"));
+        Ok(match cols {
+            Ok(c) if c.headers == ["name"] => {
+                let headers: Vec<String> = c.rows.into_iter().map(|r| r[0].clone()).collect();
+                Table { types: vec![String::new(); headers.len()], headers, rows: vec![] }
+            }
+            _ => table,
+        })
     }
 
     fn canceller(&self) -> Option<Canceller> {
@@ -189,6 +213,8 @@ fn parse(text: &str) -> Result<Table> {
                 }
                 rec.push(if tok[..1].eq_ignore_ascii_case("x") && tok.len() >= 3 && tok.ends_with('\'') {
                     format!("<{} bytes>", (tok.len() - 3) / 2)
+                } else if tok == "NULL" {
+                    super::NULL.to_string()
                 } else {
                     tok.to_string()
                 });
@@ -255,7 +281,7 @@ mod tests {
         rw.query("INSERT INTO t VALUES (1, 'it''s, a\nnew line', 1.5, x'00ff'), (2, NULL, -3, NULL)").unwrap();
         let t = rw.query("SELECT * FROM t ORDER BY id").unwrap();
         assert_eq!(t.headers, ["id", "name", "n", "b"]);
-        assert_eq!(t.rows, [vec!["1", "it's, a\nnew line", "1.5", "<2 bytes>"], vec!["2", "NULL", "-3.0", "NULL"]]);
+        assert_eq!(t.rows, [vec!["1", "it's, a\nnew line", "1.5", "<2 bytes>"], vec!["2", crate::db::NULL, "-3.0", crate::db::NULL]]);
         let e = rw.query("SELECT nope FROM nothing").err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("error"), "{e}");
         assert_eq!(rw.query("SELECT 1 AS x").unwrap().rows, [vec!["1"]], "the session goes on after an error");
@@ -268,6 +294,8 @@ mod tests {
         let e = ro.query("DELETE FROM t").err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("readonly"), "{e}");
         assert_eq!(ro.query("SELECT COUNT(*) AS c FROM t").unwrap().rows, [vec!["2"]]);
+        let empty = ro.query("SELECT id, name FROM t WHERE id > 9;").unwrap();
+        assert_eq!((empty.headers, empty.rows.len()), (vec!["id".to_string(), "name".to_string()], 0), "no rows still names the columns");
         _ = std::fs::remove_dir_all(&dir);
     }
 

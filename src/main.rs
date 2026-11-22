@@ -69,6 +69,12 @@ pub struct Settings {
     /// Rows the TUI keeps of a result; the rest isn't read into memory.
     #[serde(default = "default_max_rows")]
     pub max_rows: usize,
+    /// How the results grid looks: standard, grid, minimal, compact or record.
+    #[serde(default)]
+    pub table_layout: String,
+    /// Thousands separators and decimals aligned on the point.
+    #[serde(default = "yes")]
+    pub number_format: bool,
 }
 
 fn default_max_rows() -> usize {
@@ -81,7 +87,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { theme: String::new(), vim: true, folders: BTreeMap::new(), max_rows: default_max_rows() }
+        Settings { theme: String::new(), vim: true, folders: BTreeMap::new(), max_rows: default_max_rows(), table_layout: String::new(), number_format: true }
     }
 }
 
@@ -238,9 +244,9 @@ fn run_cli(conns: &Connections, target: &str, opts: &[&str]) -> Result<()> {
 
 fn format_table(t: &db::Table) -> String {
     let widths: Vec<usize> =
-        (0..t.headers.len()).map(|i| t.rows.iter().map(|r| r[i].chars().count()).chain([t.headers[i].chars().count()]).max().unwrap()).collect();
+        (0..t.headers.len()).map(|i| t.rows.iter().map(|r| db::shown(&r[i]).chars().count()).chain([t.headers[i].chars().count()]).max().unwrap()).collect();
     let line = |cells: &[String]| {
-        let padded: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
+        let padded: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{:<w$}", db::shown(c))).collect();
         padded.join(" | ").trim_end().to_string() + "\n"
     };
     let mut out = line(&t.headers);

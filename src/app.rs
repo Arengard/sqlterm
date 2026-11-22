@@ -13,7 +13,9 @@ use ratatui::crossterm::{execute, terminal};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Cell, Clear, List, ListState, Paragraph, Row, Table as TableWidget, TableState, Wrap};
+use ratatui::widgets::{
+    Block, Cell, Clear, List, ListState, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table as TableWidget, TableState, Wrap,
+};
 use ratatui::{DefaultTerminal, Frame};
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{LazyLock, mpsc};
@@ -41,6 +43,8 @@ enum Op {
     Delete,
     Change,
     Yank,
+    /// `ys`: wraps what the motion covers in the char typed next.
+    Surround,
 }
 
 /// Multi-key sequences waiting for their next key.
@@ -59,6 +63,14 @@ enum Pending {
     /// f/F/t/T waiting for the target char, optionally under an operator.
     Find(char, Option<Op>),
     Replace,
+    /// `ys`/`S`: the editor's selection waits for the char to wrap it in.
+    Surround,
+    /// `ds` (false) or `cs` (true) waiting for the pair to remove.
+    Unwrap(bool),
+    /// `cs` + old pair, waiting for the new one.
+    Rewrap(char),
+    /// `,`: `f` starts a flash jump; any other key repeats the last f/t backwards, then acts.
+    Comma,
     /// `>` (true) or `<` waiting for its repeat.
     Indent(bool),
     ResultsY,
@@ -70,6 +82,21 @@ enum Pending {
 type Menu = (&'static str, &'static [(&'static str, &'static str)]);
 
 /// `space x` and `ye`: every DuckDB file format, plus Markdown written as text.
+/// `space k`: editor keys that are hard to remember, as (menu key, label, the keys it runs).
+const KEYS_GROUP: [(&str, &str, &str); 9] = [
+    ("w", "Surround word…  ysiw", "ysiw"),
+    ("l", "Surround line…  yss", "yss"),
+    ("d", "Delete surrounding…  ds", "ds"),
+    ("c", "Change surrounding…  cs", "cs"),
+    ("j", "Jump to a match…  ,f", ",f"),
+    ("/", "Search…  / then n N", "/"),
+    ("*", "Search word under cursor  *", "*"),
+    ("g", "Comment line  gcc", "gcc"),
+    ("h", "All editor keys", ""),
+];
+
+static KEYS_MENU: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| KEYS_GROUP.iter().map(|&(k, l, _)| (k, l)).collect());
+
 static EXPORT_MENU: LazyLock<Vec<(&'static str, &'static str)>> =
     LazyLock::new(|| db::FORMATS.iter().map(|f| (&*f.key.to_string().leak(), f.label)).chain([("m", "Markdown")]).collect());
 
@@ -90,6 +117,7 @@ impl Pending {
                     ("s", "+search"),
                     ("w", "+windows"),
                     ("x", "+export"),
+                    ("k", "+keys"),
                     ("u", "+ui"),
                     ("q", "+quit"),
                 ],
@@ -124,11 +152,13 @@ impl Pending {
                 ],
             ),
             Pending::Group('q') => ("+quit", &[("q", "Quit")]),
-            Pending::Group('u') => ("+ui", &[("C", "Colorscheme…"), ("v", "Toggle vim mode"), ("k", "Keymaps…")]),
+            Pending::Group('u') => ("+ui", &[("C", "Colorscheme…"), ("t", "Table layout (next)"), ("v", "Toggle vim mode"), ("k", "Keymaps…")]),
             Pending::Group('x') => ("+export", EXPORT_MENU.as_slice()),
+            Pending::Group('k') => ("+keys", KEYS_MENU.as_slice()),
             Pending::Window => ("Window", &[("h", "Left"), ("j", "Down"), ("k", "Up"), ("l", "Right"), ("w", "Next"), ("o", "Maximize")]),
             Pending::G => ("g", &[("g", "First line"), ("c", "Comment…"), ("r", "Run query"), ("s", "Run statement at cursor")]),
             Pending::Gc => ("Comment", &[("c", "Toggle line comment")]),
+            Pending::Comma => (",", &[("f", "Jump to a match (flash)"), ("other", "Repeat f/t backwards")]),
             Pending::Op(_) => (
                 "Motion",
                 &[
@@ -576,6 +606,12 @@ struct ResultSet {
     kinds: Vec<(String, ValueKind)>,
     /// The query returned more rows than `Settings::max_rows`, which weren't read.
     more: bool,
+    /// Column widths set with < >; None sizes the column from its content.
+    widths: Vec<Option<usize>>,
+    /// `=`: columns as wide as their content (up to 200), not capped at 40.
+    fit: bool,
+    /// Leading columns kept on screen while scrolling right (`|`).
+    frozen: usize,
 }
 
 static NO_TABLE: Table = Table { headers: Vec::new(), rows: Vec::new(), types: Vec::new() };
@@ -653,6 +689,8 @@ struct App {
     editor_area: Rect,
     /// The editor's first visible (row, column), tracked like tui-textarea's own viewport, which isn't public.
     editor_top: (u16, u16),
+    /// `,f`: what's typed so far; matches on screen get letter labels to jump to.
+    flash: Option<String>,
     /// The line visual-line mode (V) started on; the selection always covers it whole.
     line_anchor: usize,
     mode: Mode,
@@ -674,6 +712,10 @@ struct App {
     res_col: usize,
     res_col_off: usize,
     res_height: usize,
+    /// How the results grid looks (`t`).
+    layout: TableLayout,
+    /// The column widths last drawn, which < and > start from.
+    res_widths: Vec<usize>,
     res_filter: String,
     res_filtering: bool,
     /// Last query error, shown in the results pane until the next run.
@@ -1008,7 +1050,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("{  }", "Previous or next paragraph."),
             H::Key("f  t <char>", "Jump to the next <char> on the line (f) or just before it (t)."),
             H::Key("F  T <char>", "The same, backwards."),
-            H::Key(";  ,", "Repeat the last f/t/F/T, forwards or backwards."),
+            H::Key(";  ,", "Repeat the last f/t/F/T, forwards or backwards. , acts when you press the next key."),
+            H::Key(",f", "Jump: type a few letters, every match on screen gets a letter label, press one to go there. Enter takes the nearest, esc cancels."),
             H::Blank,
             H::Text("Edit (normal mode)"),
             H::Key("x  X", "Delete the character under or before the cursor."),
@@ -1032,6 +1075,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("diw  daw", "The word, or the word with the spaces after it. iW and aW too."),
             H::Key("di(  da(", "Inside or around ( ). ib, i[ and i{ (or iB) work too."),
             H::Key("di\"  di'  di`", "Inside or around quotes."),
+            H::Key("ysiw)  yss\"", "Surround a motion or text object (yss: the line) with a pair: ( [ { < or any char."),
+            H::Key("ds(  cs'\"", "Delete or change the surrounding pair."),
             H::Blank,
             H::Text("Visual mode"),
             H::Key("y", "Copy the selection."),
@@ -1039,6 +1084,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("c", "Change the selection."),
             H::Key(">  <", "Indent or unindent the selected lines."),
             H::Key("gc", "Comment or uncomment the selected lines."),
+            H::Key("S <char>", "Surround the selection with a pair."),
             H::Key("enter", "Run the selection."),
             H::Key("esc  ctrl+c", "Leave visual mode. v and V switch between character and line selection, or leave."),
             H::Blank,
@@ -1100,6 +1146,24 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("s", "Sort by the current column. Press again to reverse."),
             H::Key("S", "Remove the sort."),
             H::Key(
+                "t",
+                "Switch the table layout, in turn: clean (the default: no lines between columns, the type as a short mark after each name such as # ## #.# s ts t/f {j}), boxed (lines between columns, full types under the names), grid (also lines between rows), minimal (like psql), compact (names only, no padding: the most data on screen) and record (one row at a time, a field per line; h/l change the row, j/k the field). It's remembered in settings.json.",
+            ),
+            H::Key(
+                "#",
+                "Number formatting on or off: thousands separators and decimals lined up on the point. Copying and exporting always use the plain values.",
+            ),
+            H::Key("<  >", "Make the current column narrower or wider."),
+            H::Key("=", "Fit every column to its content (up to 200 wide) instead of at most 40; = again goes back."),
+            H::Key(
+                "|",
+                "Freeze the columns up to the cursor, so they stay on the left while you scroll right. A thick line marks the edge. | on the last frozen column unfreezes.",
+            ),
+            H::Key(
+                "reading the grid",
+                "∅ is NULL (the text NULL shows as text). ✓ and ✗ mark booleans, …⏎ a value with more lines (enter shows it all), ◂ and ▸ columns scrolled out of view, ▴ and ▾ the sorted column. The cursor's column is tinted too. The bottom line shows the row, the column and its type, and the sort.",
+            ),
+            H::Key(
                 "v  V  enter",
                 "View the whole cell. There, y copies it and q or esc closes. JSON objects and arrays show as a tree: j/k move, l or enter opens a node, h closes it (or goes to the parent), z folds everything, Z unfolds everything, t switches between the tree and the text.",
             ),
@@ -1136,7 +1200,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("uuids", "Purple."),
             H::Key("json, lists", "Pale green."),
             H::Key("binary", "Dark grey."),
-            H::Key("NULL", "Dark grey italic."),
+            H::Key("NULL", "∅ in dark grey, so a NULL is never mistaken for the text NULL."),
             H::Key("text", "Default colour."),
         ],
     },
@@ -1221,8 +1285,20 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("space x x", "Excel."),
             H::Key("space x m", "Markdown table."),
             H::Blank,
+            H::Text("+keys: editor shortcuts, for when you don't remember them. Each runs in the query editor."),
+            H::Key("space k w", "Surround the word under the cursor, then press the pair: ' \" ( [ {. Same as ysiw."),
+            H::Key("space k l", "Surround the line. Same as yss."),
+            H::Key("space k d", "Delete the pair around the cursor, then press which: ' \" (. Same as ds."),
+            H::Key("space k c", "Change the pair around the cursor: press the old one, then the new one. Same as cs."),
+            H::Key("space k j", "Jump: type a few letters, then the label on the match you want. Same as ,f."),
+            H::Key("space k /", "Search the editor; n and N go to the next and previous match."),
+            H::Key("space k *", "Search for the word under the cursor."),
+            H::Key("space k g", "Comment or uncomment the line. Same as gcc."),
+            H::Key("space k h", "Open the query editor help page with every editor key."),
+            H::Blank,
             H::Text("+ui"),
             H::Key("space u C", "Pick a colorscheme, with a live preview."),
+            H::Key("space u t", "Switch the results table to the next layout: clean, boxed, grid, minimal, compact, record."),
             H::Key("space u v", "Turn vim mode in the query editor off (it always types, like a plain text box) or back on."),
             H::Key("space u k", "Keymaps: your mappings and every key you can map. Pick a key, press the new key you want for it."),
             H::Blank,
@@ -1237,7 +1313,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("space u C", "Pick a colorscheme. j/k preview it live, enter keeps it, esc goes back to the one you had."),
             H::Key(":colorscheme name", "Switch directly, e.g. :colorscheme tokyo-night. :colo works too."),
             H::Text(
-                "terminal (the default) uses your terminal's own colors. The others paint their own background: tokyo-night, catppuccin-mocha, rose-pine, rose-pine-moon, kanagawa, nord, gruvbox, dracula, everforest, monokai, solarized-dark, and the light catppuccin-latte, rose-pine-dawn, gruvbox-light and solarized-light. The choice is saved in settings.json.",
+                "terminal (the default) uses your terminal's own colors. The other 39 paint their own background: dark ones such as tokyo-night (also -storm and -moon), catppuccin (mocha, macchiato, frappe), rose-pine, kanagawa, nightfox, one-dark, github-dark, gruvbox, everforest, nord, dracula, ayu, flexoki and cyberdream, then light ones such as catppuccin-latte, tokyo-night-day, github-light and one-light. The picker lists them all. The choice is saved in settings.json.",
             ),
             H::Blank,
             H::Text("Vim mode"),
@@ -1373,6 +1449,7 @@ const KEYWORDS: &[&str] = &[
 pub fn run(conns: Vec<(String, String)>, target: Option<(String, String)>) -> Result<()> {
     let mut app = App::new(conns);
     app.settings = crate::load_settings();
+    app.layout = TableLayout::parse(&app.settings.table_layout);
     if !app.settings.vim {
         app.mode = Mode::Insert;
     }
@@ -1510,6 +1587,7 @@ impl App {
             editor: TextArea::default(),
             editor_area: Rect::default(),
             editor_top: (0, 0),
+            flash: None,
             line_anchor: 0,
             mode: Mode::Normal,
             doc_name: None,
@@ -1524,6 +1602,8 @@ impl App {
             res_col: 0,
             res_col_off: 0,
             res_height: 10,
+            layout: TableLayout::Clean,
+            res_widths: vec![],
             res_filter: String::new(),
             res_filtering: false,
             error: None,
@@ -1817,7 +1897,7 @@ impl App {
                     // Drivers keep one row past the limit to show there are more; HTTP ones return them all.
                     let more = table.rows.len() > max;
                     table.rows.truncate(max);
-                    ResultSet { kinds: table.column_kinds(), sql, table, more }
+                    ResultSet { kinds: table.column_kinds(), widths: vec![None; table.headers.len()], fit: false, frozen: 0, sql, table, more }
                 })
                 .collect();
             self.select_tab(n - 1);
@@ -2096,6 +2176,7 @@ impl App {
         if !self.tree_filtering
             && !self.res_filtering
             && self.pending.is_none()
+            && self.flash.is_none()
             && let Some(keys) = self.keymap.lookup(self.key_context(), &key).map(<[KeyEvent]>::to_vec)
         {
             return keys.into_iter().for_each(|k| self.on_builtin_key(k));
@@ -2130,6 +2211,9 @@ impl App {
         if let Some(p) = self.pending.take() {
             return self.on_pending(p, key);
         }
+        if self.flash.is_some() {
+            return self.on_flash(key);
+        }
         // LazyVim window moves; insert mode keeps ctrl keys for editing, like vim.
         if ctrl && self.mode != Mode::Insert {
             match key.code {
@@ -2150,6 +2234,7 @@ impl App {
 
     fn focus(&mut self, pane: Pane) {
         if self.pane == Pane::Query && pane != Pane::Query {
+            self.flash = None;
             self.editor.cancel_selection();
             self.mode = Mode::Normal;
             self.completion = None;
@@ -2217,8 +2302,12 @@ impl App {
     fn on_pending(&mut self, p: Pending, key: KeyEvent) {
         let c = match key.code {
             KeyCode::Char(c) => c,
-            KeyCode::Esc => return,
-            _ => return,
+            _ => {
+                if p == Pending::Surround && self.mode == Mode::Normal {
+                    self.editor.cancel_selection();
+                }
+                return;
+            }
         };
         match p {
             Pending::Leader => match c {
@@ -2230,7 +2319,7 @@ impl App {
                 }
                 '?' => self.popup = Some(Popup::Help { section: 0, scroll: 0 }),
                 'o' => self.edit_external = true,
-                'f' | 'c' | 'd' | 's' | 'w' | 'x' | 'u' | 'q' => self.pending = Some(Pending::Group(c)),
+                'f' | 'c' | 'd' | 's' | 'w' | 'x' | 'k' | 'u' | 'q' => self.pending = Some(Pending::Group(c)),
                 _ => {}
             },
             Pending::Group(g) => match (g, c) {
@@ -2242,6 +2331,7 @@ impl App {
                 ('u', 'C') => self.popup = Some(Popup::Themes { sel: theme::index(), before: theme::index() }),
                 ('u', 'v') => self.toggle_vim(),
                 ('u', 'k') => self.popup = Some(Popup::Keymaps { input: input(""), sel: 0, capture: None }),
+                ('u', 't') => self.next_layout(),
                 ('c', 'f') => self.format_query(),
                 ('c', 'r') => self.execute(None),
                 ('c', 's') => self.execute(Some(self.statement_at_cursor())),
@@ -2259,6 +2349,12 @@ impl App {
                 ('d', 'r') => self.refresh(),
                 ('d', 'i') if self.can_import() => self.popup = Some(Popup::ImportPath(input(""))),
                 ('x', _) => self.open_export(c),
+                ('k', 'h') => self.popup = Some(Popup::Help { section: 3, scroll: 0 }),
+                ('k', _) => {
+                    let Some(&(_, _, keys)) = KEYS_GROUP.iter().find(|g| g.0.starts_with(c)) else { return };
+                    self.focus(Pane::Query);
+                    crate::keymap::parse(keys).unwrap().into_iter().for_each(|k| self.on_builtin_key(k));
+                }
                 ('s', 'h') => self.popup = Some(Popup::Help { section: 0, scroll: 0 }),
                 ('s', 'k') => self.popup = Some(Popup::Help { section: 6, scroll: 0 }),
                 ('s', 'r') => {
@@ -2293,32 +2389,28 @@ impl App {
             Pending::Gc => {}
             Pending::Op(op) => self.on_operator(op, key),
             Pending::Object(op, around) => {
-                let (row, col) = self.editor.cursor();
-                let lines = self.editor.lines();
-                // Brackets may span lines, so they search the whole buffer; words and quotes stay on the line, as in vim.
-                let (text, first_row) = if matches!(c, '(' | ')' | 'b' | '[' | ']' | '{' | '}' | 'B') {
-                    (lines.join("\n").chars().collect::<Vec<char>>(), 0)
-                } else {
-                    (lines[row].chars().collect(), row)
-                };
-                let start: usize = lines[first_row..row].iter().map(|l| l.chars().count() + 1).sum();
-                // A char offset into `text` as (row, col).
-                let pos = |mut at: usize| {
-                    let mut r = first_row;
-                    while r + 1 < lines.len() && at > lines[r].chars().count() {
-                        at -= lines[r].chars().count() + 1;
-                        r += 1;
-                    }
-                    (r as u16, at as u16)
-                };
-                if let Some((s, e)) = text_object(&text, start + col, c, around) {
-                    let (s, e) = (pos(s), pos(e));
+                if let Some((s, e)) = self.object_range(c, around) {
                     self.editor.move_cursor(CursorMove::Jump(s.0, s.1));
                     self.editor.start_selection();
                     self.editor.move_cursor(CursorMove::Jump(e.0, e.1));
                     self.apply_op(op);
                 }
             }
+            Pending::Surround => {
+                let Some(((r1, c1), (r2, mut c2))) = self.editor.selection_range() else { return };
+                // Vim's v selection includes the char under the cursor; the editor's ends before it.
+                if self.mode == Mode::Visual {
+                    c2 = (c2 + 1).min(self.editor.lines()[r2].chars().count());
+                }
+                self.editor.cancel_selection();
+                rewrite_lines(&mut self.editor, |l| surround(l, (r1, c1), (r2, c2), false, Some(surround_pair(c))));
+                self.replaced = Some(self.editor.lines().to_vec());
+                self.editor.move_cursor(CursorMove::Jump(r1 as u16, c1 as u16));
+                self.mode = Mode::Normal;
+            }
+            Pending::Unwrap(true) => self.pending = Some(Pending::Rewrap(c)),
+            Pending::Unwrap(false) => self.rewrap(c, None),
+            Pending::Rewrap(old) => self.rewrap(old, Some(surround_pair(c))),
             Pending::Find(kind, op) => {
                 self.last_find = Some((kind, c));
                 self.find(kind, c, op);
@@ -2331,6 +2423,16 @@ impl App {
                     e.insert_char(c);
                     e.move_cursor(CursorMove::Back);
                 }
+            }
+            Pending::Comma if c == 'f' => {
+                self.flash = Some(String::new());
+                self.status = Ok("jump to: type a few letters, then a label".into());
+            }
+            Pending::Comma => {
+                if let Some((kind, ch)) = self.last_find {
+                    self.find(flip_find(kind), ch, None);
+                }
+                self.on_builtin_key(key);
             }
             Pending::Indent(right) if c == if right { '>' } else { '<' } => {
                 let row = self.editor.cursor().0;
@@ -2347,9 +2449,13 @@ impl App {
                 let t = self.table();
                 let row = &t.rows[r];
                 let text = match c {
-                    'c' => row.get(self.res_col).cloned().unwrap_or_default(),
-                    'y' => row.join("\t"),
-                    'a' => std::iter::once(&t.headers).chain(self.res_rows.iter().map(|&i| &t.rows[i])).map(|r| r.join("\t")).collect::<Vec<_>>().join("\n"),
+                    'c' => row.get(self.res_col).map_or("", |v| db::shown(v)).to_string(),
+                    'y' => row.iter().map(|v| db::shown(v)).collect::<Vec<_>>().join("\t"),
+                    'a' => std::iter::once(&t.headers)
+                        .chain(self.res_rows.iter().map(|&i| &t.rows[i]))
+                        .map(|r| r.iter().map(|v| db::shown(v)).collect::<Vec<_>>().join("\t"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                     'f' => return self.pending = Some(Pending::ResultsYF),
                     'e' => return self.pending = Some(Pending::Group('x')),
                     _ => return,
@@ -2458,7 +2564,16 @@ impl App {
         items[lo..=hi].iter().filter_map(|it| if let Item::Conn(i) = *it { self.conns[i].saved.then_some(i) } else { None }).collect()
     }
 
-    fn save_folders(&mut self) {
+    /// Switches the results grid to the next layout and remembers it.
+    fn next_layout(&mut self) {
+        self.layout = self.layout.next();
+        self.settings.table_layout = self.layout.name().into();
+        self.save_settings();
+        self.status = Ok(format!("table layout: {} (t in the results, or space u t, for the next one)", self.layout.name()));
+    }
+
+    /// Saves settings.json (folders, table layout, number formatting).
+    fn save_settings(&mut self) {
         if let Err(e) = crate::save_settings(&self.settings) {
             self.status = err(e);
         }
@@ -2480,7 +2595,7 @@ impl App {
             }
         }
         self.settings.folders.retain(|_, p| !p.is_empty());
-        self.save_folders();
+        self.save_settings();
     }
 
     fn select_folder(&mut self, path: &str) {
@@ -2637,7 +2752,7 @@ impl App {
                 self.save_conns();
                 if let Some(folder) = folder {
                     self.settings.folders.insert(name.clone(), folder);
-                    self.save_folders();
+                    self.save_settings();
                 }
                 self.status = Ok(format!("duplicated as {name}"));
             }
@@ -2880,7 +2995,7 @@ impl App {
                         p => self.settings.folders.insert(name.clone(), p.to_string()),
                     };
                 }
-                self.save_folders();
+                self.save_settings();
                 let to = if path.is_empty() { "the top level".to_string() } else { path };
                 self.status = Ok(format!("moved {} to {to}", names.join(", ")));
                 if let Some(i) = self.conns.iter().position(|c| c.name == names[0]) {
@@ -3334,6 +3449,38 @@ impl App {
         self.apply_op(op);
     }
 
+    /// Ends of the text object `c` (around or inner) at the cursor, as (row, col), the end exclusive.
+    fn object_range(&self, c: char, around: bool) -> Option<((u16, u16), (u16, u16))> {
+        let (row, col) = self.editor.cursor();
+        let lines = self.editor.lines();
+        // Brackets may span lines, so they search the whole buffer; words and quotes stay on the line, as in vim.
+        let (text, first_row) = if matches!(c, '(' | ')' | 'b' | '[' | ']' | '{' | '}' | 'B') {
+            (lines.join("\n").chars().collect::<Vec<char>>(), 0)
+        } else {
+            (lines[row].chars().collect(), row)
+        };
+        let start: usize = lines[first_row..row].iter().map(|l| l.chars().count() + 1).sum();
+        // A char offset into `text` as (row, col).
+        let pos = |mut at: usize| {
+            let mut r = first_row;
+            while r + 1 < lines.len() && at > lines[r].chars().count() {
+                at -= lines[r].chars().count() + 1;
+                r += 1;
+            }
+            (r as u16, at as u16)
+        };
+        text_object(&text, start + col, c, around).map(|(s, e)| (pos(s), pos(e)))
+    }
+
+    /// `ds` (new = None) or `cs`: removes the pair `old` around the cursor, putting `new` in its place.
+    fn rewrap(&mut self, old: char, new: Option<(char, char)>) {
+        let Some((s, e)) = self.object_range(old, true) else { return };
+        let (s, e) = ((s.0 as usize, s.1 as usize), (e.0 as usize, e.1 as usize));
+        rewrite_lines(&mut self.editor, |l| surround(l, s, e, true, new));
+        self.replaced = Some(self.editor.lines().to_vec());
+        self.editor.move_cursor(CursorMove::Jump(s.0 as u16, s.1 as u16));
+    }
+
     fn apply_op(&mut self, op: Op) {
         let e = &mut self.editor;
         match op {
@@ -3342,6 +3489,7 @@ impl App {
                 e.cut();
                 self.mode = Mode::Insert;
             }
+            Op::Surround => self.pending = Some(Pending::Surround),
             Op::Yank => {
                 let start = e.selection_range().map(|(s, _)| s);
                 e.copy();
@@ -3360,8 +3508,10 @@ impl App {
         let e = &mut self.editor;
         let last_row = e.lines().len() - 1;
         match c {
-            _ if c == ['d', 'c', 'y'][op as usize] => {
-                if op == Op::Change {
+            's' if op == Op::Yank => self.pending = Some(Pending::Op(Op::Surround)),
+            's' if op != Op::Surround => self.pending = Some(Pending::Unwrap(op == Op::Change)),
+            _ if c == ['d', 'c', 'y', 's'][op as usize] => {
+                if matches!(op, Op::Change | Op::Surround) {
                     first_non_blank(e);
                     e.start_selection();
                     e.move_cursor(CursorMove::End);
@@ -3419,6 +3569,10 @@ impl App {
                 KeyCode::Char('z') => self.undo(),
                 _ => return false,
             }
+            return true;
+        }
+        if key.code == KeyCode::Char(',') {
+            self.pending = Some(Pending::Comma);
             return true;
         }
         if self.motion(key) {
@@ -3559,6 +3713,10 @@ impl App {
             return true;
         }
         let line = self.mode == Mode::VisualLine;
+        if key.code == KeyCode::Char(',') {
+            self.pending = Some(Pending::Comma);
+            return true;
+        }
         if self.motion(key) {
             if line {
                 self.select_lines();
@@ -3591,6 +3749,10 @@ impl App {
             }
             KeyCode::Char('g') => {
                 self.pending = Some(Pending::G);
+                return true;
+            }
+            KeyCode::Char('S') => {
+                self.pending = Some(Pending::Surround);
                 return true;
             }
             KeyCode::Enter => {
@@ -3644,7 +3806,8 @@ impl App {
     fn apply_res_filter(&mut self) {
         let needle = self.res_filter.to_lowercase();
         let rows = &self.table().rows;
-        let mut res_rows: Vec<usize> = (0..rows.len()).filter(|&i| needle.is_empty() || rows[i].iter().any(|c| c.to_lowercase().contains(&needle))).collect();
+        let mut res_rows: Vec<usize> =
+            (0..rows.len()).filter(|&i| needle.is_empty() || rows[i].iter().any(|c| db::shown(c).to_lowercase().contains(&needle))).collect();
         if let Some((col, asc)) = self.sort {
             res_rows.sort_by(|&a, &b| {
                 let (x, y) = (&rows[a][col], &rows[b][col]);
@@ -3720,7 +3883,7 @@ impl App {
             for k in key {
                 let (here, there) = key_ends(k, incoming);
                 match headers.iter().position(|h| same(h, here.2)).map(|i| row[i].as_str()) {
-                    Some("NULL") => return self.status = Err(format!("{} is NULL: no row to go to", here.2)),
+                    Some(db::NULL) => return self.status = Err(format!("{} is NULL: no row to go to", here.2)),
                     Some(v) => conds.push(format!("{} = {}", db::quote_ident(q, there.2), db::lit(v))),
                     None => return self.status = Err(format!("the results lack {}, part of the key", here.2)),
                 }
@@ -3768,7 +3931,7 @@ impl App {
         let key_cols = if !key_cols.is_empty() && key_cols.len() == pk.len() { key_cols } else { (0..headers.len()).collect() };
         let row = &t.rows[r];
         let cond = |i: usize| match row[i].as_str() {
-            "NULL" => format!("{} IS NULL", db::quote_ident(q, &headers[i])),
+            db::NULL => format!("{} IS NULL", db::quote_ident(q, &headers[i])),
             v => format!("{} = {}", db::quote_ident(q, &headers[i]), db::lit(v)),
         };
         let wh = key_cols.into_iter().map(cond).collect::<Vec<_>>().join(" AND ");
@@ -3852,7 +4015,8 @@ impl App {
         if let Some(inp) = self.popup.as_mut().and_then(Popup::input_mut) {
             inp.insert_str(text.replace(['\r', '\n'], ""));
         } else if self.popup.is_none() && self.pane == Pane::Query && self.mode == Mode::Insert {
-            self.editor.insert_str(text);
+            // Terminals often paste line breaks as \r, which the editor would keep inside one line.
+            self.editor.insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
         } else {
             self.import_files(&text);
         }
@@ -3908,6 +4072,22 @@ impl App {
 
     fn on_results(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // The record layout shows one row: j/k move between its fields, h/l between rows.
+        if self.layout == TableLayout::Record && !ctrl {
+            let fields = self.table().headers.len().saturating_sub(1);
+            let rows = self.res_rows.len().saturating_sub(1);
+            let moved = match key.code {
+                KeyCode::Char('j') | KeyCode::Down => Some((self.res_sel, (self.res_col + 1).min(fields))),
+                KeyCode::Char('k') | KeyCode::Up => Some((self.res_sel, self.res_col.saturating_sub(1))),
+                KeyCode::Char('l') | KeyCode::Right => Some(((self.res_sel + 1).min(rows), self.res_col)),
+                KeyCode::Char('h') | KeyCode::Left => Some((self.res_sel.saturating_sub(1), self.res_col)),
+                _ => None,
+            };
+            if let Some((row, col)) = moved {
+                (self.res_sel, self.res_col) = (row, col);
+                return true;
+            }
+        }
         let last = self.res_rows.len().saturating_sub(1);
         let last_col = self.table().headers.len().saturating_sub(1);
         let tabs = self.results.len();
@@ -3936,6 +4116,39 @@ impl App {
             KeyCode::Char('u') => self.write_dml('u'),
             KeyCode::Char('d') => self.write_dml('d'),
             KeyCode::Char('i') => self.write_dml('i'),
+            KeyCode::Char('t') => self.next_layout(),
+            KeyCode::Char('#') => {
+                self.settings.number_format = !self.settings.number_format;
+                self.save_settings();
+                self.status = Ok(format!("number formatting {}", if self.settings.number_format { "on" } else { "off" }));
+            }
+            KeyCode::Char(c @ ('<' | '>')) => {
+                let (col, step) = (self.res_col, if c == '>' { 2 } else { -2 });
+                let drawn = self.res_widths.get(col).copied().unwrap_or(10);
+                if let Some(r) = self.results.get_mut(self.res_tab)
+                    && let Some(w) = r.widths.get_mut(col)
+                {
+                    // From the width set before, so presses between two redraws all count.
+                    *w = Some((w.unwrap_or(drawn) as i64 + step).clamp(3, 200) as usize);
+                }
+            }
+            KeyCode::Char('=') => {
+                if let Some(r) = self.results.get_mut(self.res_tab) {
+                    r.widths.iter_mut().for_each(|w| *w = None);
+                    r.fit = !r.fit;
+                    self.status = Ok(if r.fit { "columns fit their content (= again: back to at most 40 wide)" } else { "columns at most 40 wide" }.into());
+                }
+            }
+            KeyCode::Char('|') => {
+                let col = self.res_col;
+                if let Some(r) = self.results.get_mut(self.res_tab) {
+                    r.frozen = if r.frozen == col + 1 { 0 } else { col + 1 };
+                    self.status = Ok(match r.frozen {
+                        0 => "columns unfrozen".into(),
+                        n => format!("first {n} column(s) frozen (| on the last of them unfreezes)"),
+                    });
+                }
+            }
             KeyCode::Char('o') => self.follow_key(false),
             KeyCode::Char('O') => self.follow_key(true),
             KeyCode::Char('f' | 'F') if !self.table().headers.is_empty() => self.popup = Some(Popup::Columns { input: input(""), sel: 0 }),
@@ -3957,7 +4170,7 @@ impl App {
             KeyCode::Char('v' | 'V') | KeyCode::Enter => {
                 let Some(&r) = self.res_rows.get(self.res_sel) else { return true };
                 let t = self.table();
-                let Some(value) = t.rows[r].get(self.res_col).cloned() else { return true };
+                let Some(value) = t.rows[r].get(self.res_col).map(|v| db::shown(v).to_string()) else { return true };
                 let tree = JsonTree::parse(&value);
                 self.popup = Some(Popup::Value { column: t.headers[self.res_col].clone(), value, tree });
             }
@@ -4147,7 +4360,7 @@ impl App {
                             self.settings.folders.remove(name);
                         }
                         self.save_conns();
-                        self.save_folders();
+                        self.save_settings();
                         self.status = Ok(format!("deleted {}", names.join(", ")));
                         self.tree_sel = self.tree_sel.min(self.tree_items().len().saturating_sub(1));
                     }
@@ -4385,7 +4598,7 @@ impl App {
                                     Some(i) => {
                                         if let Some(folder) = self.settings.folders.remove(&self.conns[i].name) {
                                             self.settings.folders.insert(conn.name.clone(), folder);
-                                            self.save_folders();
+                                            self.save_settings();
                                         }
                                         self.conns[i] = conn;
                                         i
@@ -4538,10 +4751,26 @@ impl App {
         self.draw_completion(f);
         self.draw_status(f, status);
         self.draw_footer(f, footer);
-        if let Some(menu) = self.pending.and_then(Pending::menu) {
-            draw_menu(f, main, menu);
+        if let Some((title, items)) = self.pending.and_then(Pending::menu) {
+            let labels: Vec<String> = items.iter().map(|&(k, l)| self.menu_label(k, l)).collect();
+            let items: Vec<(&str, &str)> = items.iter().zip(&labels).map(|(&(k, _), l)| (k, l.as_str())).collect();
+            draw_menu(f, main, (title, &items));
         }
         self.draw_popup(f, main);
+        scrub_controls(f.buffer_mut());
+    }
+
+    /// A which-key label, with your own key in front of the built-in one when you've mapped one to it in `space k`.
+    fn menu_label(&self, key: &str, label: &str) -> String {
+        let keys = match self.pending {
+            Some(Pending::Group('k')) => KEYS_GROUP.iter().find(|g| g.0 == key).map_or("", |g| g.2),
+            _ => "",
+        };
+        let mine = ["normal", "global"].iter().find_map(|c| self.keymap.file.get(*c)?.iter().find(|(_, rhs)| !keys.is_empty() && *rhs == keys));
+        match mine {
+            Some((lhs, _)) => label.replacen("  ", &format!("  {lhs} · "), 1),
+            None => label.to_string(),
+        }
     }
 
     fn draw_status(&self, f: &mut Frame, area: Rect) {
@@ -4638,6 +4867,7 @@ impl App {
                 ("s", "sort"),
                 ("f", "column"),
                 ("v", "view"),
+                ("t", "layout"),
                 ("y", "copy/export…"),
                 ("space x", "export"),
                 ("ctrl+k", "↑ query"),
@@ -4756,6 +4986,64 @@ impl App {
         let (row, col) = self.editor.cursor();
         let inner = Block::bordered().inner(area);
         self.editor_top = (next_scroll_top(self.editor_top.0, row as u16, inner.height), next_scroll_top(self.editor_top.1, col as u16, inner.width));
+        let style = Style::new().fg(theme::get().warn).add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        for ((r, c), label) in self.flash_targets() {
+            let at = (inner.x + c as u16 - self.editor_top.1, inner.y + r as u16 - self.editor_top.0);
+            if let Some(cell) = f.buffer_mut().cell_mut(at) {
+                cell.set_char(label).set_style(style);
+            }
+        }
+    }
+
+    /// The flash matches on screen, nearest the cursor first, each with its label. Letters that could
+    /// continue a match aren't labels, so typing more of the word keeps narrowing.
+    fn flash_targets(&self) -> Vec<((usize, usize), char)> {
+        let Some(pat) = self.flash.as_deref().filter(|p| !p.is_empty()) else { return vec![] };
+        let low = |s: &str| s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
+        let pat = low(pat);
+        let inner = Block::bordered().inner(self.editor_area);
+        let (top, left) = (self.editor_top.0 as usize, self.editor_top.1 as usize);
+        let (mut hits, mut next) = (vec![], BTreeSet::new());
+        for (r, line) in self.editor.lines().iter().enumerate().skip(top).take(inner.height as usize) {
+            let l = low(line);
+            for c in (0..l.len()).filter(|&c| l[c..].starts_with(&pat)) {
+                next.extend(l.get(c + pat.len()).copied());
+                if (left..left + inner.width as usize).contains(&c) {
+                    hits.push((r, c));
+                }
+            }
+        }
+        let (cr, cc) = self.editor.cursor();
+        hits.sort_by_key(|&(r, c)| (r.abs_diff(cr), c.abs_diff(cc)));
+        hits.into_iter().zip("asdfghjklqwertyuiopzxcvbnm".chars().filter(|l| !next.contains(l))).collect()
+    }
+
+    fn on_flash(&mut self, key: KeyEvent) {
+        let targets = self.flash_targets();
+        let to = match key.code {
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => match targets.iter().find(|t| t.1 == c) {
+                Some(&(at, _)) => Some(at),
+                None => {
+                    self.flash.as_mut().unwrap().push(c);
+                    self.status = Ok(format!("jump to: {}", self.flash.as_ref().unwrap()));
+                    return;
+                }
+            },
+            KeyCode::Backspace => {
+                self.flash.as_mut().unwrap().pop();
+                return;
+            }
+            KeyCode::Enter => targets.first().map(|t| t.0),
+            _ => None,
+        };
+        self.flash = None;
+        self.status = Ok(String::new());
+        if let Some((r, c)) = to {
+            self.editor.move_cursor(CursorMove::Jump(r as u16, c as u16));
+            if self.mode == Mode::VisualLine {
+                self.select_lines();
+            }
+        }
     }
 
     fn draw_completion(&self, f: &mut Frame) {
@@ -4797,98 +5085,259 @@ impl App {
             f.render_widget(Paragraph::new(e.as_str()).fg(theme::get().error).wrap(Wrap { trim: false }).block(block), area);
             return;
         }
+        let layout = self.layout;
+        if layout == TableLayout::Record {
+            return self.draw_record(f, area, focused);
+        }
         let current = self.results.get(self.res_tab);
         let t = current.map_or(&NO_TABLE, |r| &r.table);
-        self.res_height = area.height.saturating_sub(4) as usize; // borders + 2-line header
-        let height = self.res_height.max(1);
+        let n = t.headers.len();
+        let kinds = current.map_or(&[][..], |r| &r.kinds);
+        let kind = |i: usize| kinds.get(i).map_or(ValueKind::Other, |c| c.1);
+        let numeric = |i| matches!(kind(i), ValueKind::Integer | ValueKind::Float | ValueKind::Decimal);
+        let clean = layout == TableLayout::Clean;
+        let grid = layout == TableLayout::Grid;
+        let types_line = matches!(layout, TableLayout::Boxed | TableLayout::Grid);
+        let header_rule = matches!(layout, TableLayout::Clean | TableLayout::Minimal);
+        let pad = if layout == TableLayout::Compact { 0 } else { 1 };
+        let row_h = if grid { 2 } else { 1 };
+        let head_h: u16 = if layout == TableLayout::Compact { 1 } else { 2 };
+        self.res_height = (area.height.saturating_sub(2 + head_h) as usize / row_h).max(1);
+        let height = self.res_height;
         self.res_sel = self.res_sel.min(self.res_rows.len().saturating_sub(1));
         if self.res_sel < self.res_off {
             self.res_off = self.res_sel;
         } else if self.res_sel >= self.res_off + height {
             self.res_off = self.res_sel + 1 - height;
         }
-        let kinds = current.map_or(&[][..], |r| &r.kinds);
-        let kind = |i: usize| kinds.get(i).map_or(ValueKind::Other, |c| c.1);
-        // Size each column from a sample of rows, its name and its type label.
-        let mut widths: Vec<usize> = (0..t.headers.len())
-            .map(|i| {
-                let label = kinds.get(i).map_or(0, |c| c.0.chars().count());
-                t.rows.iter().take(1000).map(|r| r[i].width()).chain([t.headers[i].width(), label]).max().unwrap().clamp(4, 40)
+        // Numbers are shown formatted (copies and exports keep the raw text); decimals pad to the column's longest fraction.
+        // Ids keep their digits together: 1,001 reads wrong for a key.
+        let fmt = self.settings.number_format;
+        let is_id = |i: usize| {
+            let h = &t.headers[i];
+            h.eq_ignore_ascii_case("id") || h.to_ascii_lowercase().ends_with("_id") || h.ends_with("Id")
+        };
+        let grouped = |i: usize| fmt && numeric(i) && !is_id(i);
+        let sample = || t.rows.iter().take(1000);
+        let frac: Vec<usize> = (0..n)
+            .map(|i| match grouped(i) {
+                true => sample().filter(|r| show_number(&r[i], 0).is_some()).filter_map(|r| r[i].split_once('.').map(|(_, d)| d.len())).max().unwrap_or(0),
+                false => 0,
             })
             .collect();
-        let numeric = |i| matches!(kind(i), ValueKind::Integer | ValueKind::Float | ValueKind::Decimal);
+        let show = |i: usize, v: &str| show_value(v, kind(i), grouped(i).then_some(frac[i]));
+        // The header's muted suffix: the type glyph (clean), the sort mark.
+        let suffix = |i: usize| {
+            let glyph = if clean { type_glyph(kind(i), kinds.get(i).map_or("", |c| c.0.as_str())) } else { "" };
+            let sort = match self.sort {
+                Some((c, true)) if c == i => "▴",
+                Some((c, false)) if c == i => "▾",
+                _ => "",
+            };
+            [glyph, sort].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+        };
+        // Size each column from a sample of rows, its header and its type label: at most 30% of the screen
+        // (40% at least 20 wide), as wide as its content with =, or as set with < >.
+        let fit_all = current.is_some_and(|r| r.fit);
+        let cap = if fit_all { 200 } else { (area.width as usize * 3 / 10).max(20) };
+        let want: Vec<usize> = (0..n)
+            .map(|i| {
+                let label = if types_line { kinds.get(i).map_or(0, |c| c.0.width()) } else { 0 };
+                let head = t.headers[i].width() + suffix(i).width() + usize::from(!suffix(i).is_empty());
+                // A multi-line value shows its first line and …⏎.
+                let shown_w = |v: String| v.split_once('\n').map_or(v.width(), |(a, _)| a.width() + 2);
+                sample().map(|r| shown_w(show(i, &r[i]))).chain([head, label]).max().unwrap_or(0).clamp(3, 200)
+            })
+            .collect();
+        let set = |i: usize| current.and_then(|r| r.widths.get(i).copied().flatten());
+        let mut widths: Vec<usize> = (0..n).map(|i| set(i).unwrap_or(want[i].min(cap))).collect();
+        // Frozen columns stay on the left; the rest scroll so the cursor column is on screen.
+        let frozen = current.map_or(0, |r| r.frozen).min(n);
+        // The clean layout has no line between columns, only the padding; frozen columns end with ║.
+        let sep_w = |i: usize| usize::from(!(clean && i + 1 != frozen));
+        let col_w = |w: &[usize], i: usize| w[i] + 2 * pad + sep_w(i);
         let gutter = t.rows.len().max(1).to_string().len() + 1;
-        // Scroll columns so the cursor column is on screen; each column is padding(2) + separator(1) wide.
-        let inner = area.width.saturating_sub(2 + gutter as u16 + 1) as usize;
-        self.res_col_off = self.res_col_off.min(self.res_col);
-        while self.res_col_off < self.res_col && widths[self.res_col_off..=self.res_col].iter().map(|w| w + 3).sum::<usize>() > inner {
+        let room_all = (area.width as usize).saturating_sub(2 + gutter + 1);
+        let room = room_all.saturating_sub((0..frozen).map(|i| col_w(&widths, i)).sum::<usize>());
+        self.res_col_off = self.res_col_off.max(frozen).min(self.res_col.max(frozen));
+        while self.res_col_off < self.res_col && (self.res_col_off..=self.res_col).map(|i| col_w(&widths, i)).sum::<usize>() > room {
             self.res_col_off += 1;
         }
-        let cols = self.res_col_off.min(t.headers.len());
+        let first = self.res_col_off.min(n);
         // Render only the columns that fit: overflowing Length constraints make ratatui squeeze the leading ones to zero.
         let mut used = 0;
-        let last = (cols..t.headers.len()).take_while(|&i| {
-            used += widths[i] + 3;
-            used <= inner
+        let fits = (first..n).take_while(|&i| {
+            used += col_w(&widths, i);
+            used <= room
         });
-        let mut last = last.last().map_or(cols + 1, |i| i + 1).min(t.headers.len());
-        // Show the next column cut down to the leftover space, so it's clear more columns follow.
-        let rest = inner.saturating_sub(widths[cols..last].iter().map(|w| w + 3).sum::<usize>());
-        if last < t.headers.len() && rest >= 6 {
-            widths[last] = rest - 3;
+        let mut last = fits.last().map_or(first + 1, |i| i + 1).min(n);
+        let rest = room.saturating_sub((first..last).map(|i| col_w(&widths, i)).sum::<usize>());
+        if last < n && rest >= 3 + 2 * pad + sep_w(last) {
+            // Show the next column cut down to the leftover space, so it's clear more columns follow.
+            widths[last] = rest - 2 * pad - sep_w(last);
             last += 1;
+        } else if last == n {
+            // Everything fits: give the room left to columns that were cut short, narrowest first.
+            let mut left = rest;
+            let mut cut: Vec<usize> = (first..last).filter(|&i| set(i).is_none() && want[i] > widths[i]).collect();
+            cut.sort_by_key(|&i| widths[i]);
+            for i in cut {
+                let more = (want[i] - widths[i]).min(left);
+                widths[i] += more;
+                left -= more;
+            }
         }
-        let hidden = (cols, t.headers.len() - last);
+        self.res_widths = widths.clone();
+        let visible: Vec<usize> = (0..frozen).chain(first..last).collect();
+        let hidden = (first - frozen, n - last);
 
-        let sep = || Cell::from("│").fg(theme::get().muted);
-        let fit = fit_cell;
-        let row_cells = |values: &[String], num: usize| {
-            let mut cells = vec![Cell::from(format!("{num:>w$}", w = gutter - 1)).fg(theme::get().muted), sep()];
-            for (i, v) in values.iter().enumerate().take(last).skip(cols) {
-                let text = fit(v, widths[i], numeric(i));
-                cells.push(if v == "NULL" { Cell::from(text).fg(theme::get().muted).italic() } else { Cell::from(text).style(kind_style(kind(i), v)) });
-                cells.push(sep());
+        let th = theme::get();
+        let muted = Style::new().fg(th.muted);
+        let sep = |i: usize| match (i + 1 == frozen, layout) {
+            (true, _) => "║",
+            (false, TableLayout::Clean) => "",
+            (false, TableLayout::Minimal) => " ",
+            _ => "│",
+        };
+        // Where a separator meets a horizontal rule.
+        let joint = |s: &str, end: bool| match s {
+            "║" => "╫",
+            "" => "",
+            " " => "─",
+            _ if end => "┤",
+            _ => "┼",
+        };
+        let text = |s: &str, w: usize, right: bool| {
+            let padded = fit_cell(s, w, right);
+            if pad == 0 { padded[1..padded.len() - 1].to_string() } else { padded }
+        };
+        // In the grid layout each row carries the line under it.
+        let cell =
+            |line: Line<'static>, under: &str| if grid { Cell::from(Text::from(vec![line, Line::styled(under.to_string(), muted)])) } else { Cell::from(line) };
+        let row_cells = |values: &[String], num: usize, at_cursor: bool| {
+            let num_style = if at_cursor { Style::new().fg(th.accent).bold() } else { muted };
+            let mut cells = vec![cell(Line::styled(format!("{num:>w$}", w = gutter - 1), num_style), &"─".repeat(gutter)), cell(Line::styled("│", muted), "┼")];
+            for &i in &visible {
+                let v = &values[i];
+                let style = if v == db::NULL { muted } else { kind_style(kind(i), v) };
+                let shown = text(&show(i, v), widths[i], numeric(i));
+                // ✓ / ✗ and the …⏎ of multi-line text are muted, the value keeps its color.
+                let spans: Vec<Span> = match shown.find(['✓', '✗']) {
+                    Some(at) => {
+                        let (lead, rest) = shown.split_at(at);
+                        let glyph_end = rest.char_indices().nth(1).map_or(rest.len(), |(j, _)| j);
+                        vec![
+                            Span::raw(lead.to_string()),
+                            Span::styled(rest[..glyph_end].to_string(), muted),
+                            Span::styled(rest[glyph_end..].to_string(), style),
+                        ]
+                    }
+                    None => match shown.find("…⏎") {
+                        Some(at) => vec![Span::styled(shown[..at].to_string(), style), Span::styled(shown[at..].to_string(), muted)],
+                        None => vec![Span::styled(shown, style)],
+                    },
+                };
+                let mut line = Line::from(spans);
+                // Frozen columns read as row labels, in the header's shade.
+                if i < frozen {
+                    line = line.style(Style::new().bg(th.header_bg));
+                }
+                cells.push(cell(line, &"─".repeat(widths[i] + 2 * pad)));
+                let s = sep(i);
+                cells.push(cell(Line::styled(s, muted), joint(s, Some(&i) == visible.last())));
             }
             cells
         };
-        // Column name over its type, like DuckDB's CLI.
-        let mut header_cells = vec![Cell::from(""), sep()];
-        for (i, h) in t.headers.iter().enumerate().take(last).skip(cols) {
-            let label = kinds.get(i).map_or("", |c| c.0.as_str());
-            let name = Line::styled(fit(h, widths[i], false), Style::new().bold().fg(theme::get().accent));
-            let ty = Line::styled(fit(label, widths[i], false), Style::new().fg(theme::get().muted).italic());
-            header_cells.extend([Cell::from(Text::from(vec![name, ty])), Cell::from("│\n│").fg(theme::get().muted)]);
+        // The header: name and muted suffix, over the type (boxed, grid) or a rule (clean, minimal).
+        let mut header_cells = vec![
+            Cell::from(Text::from(vec![
+                Line::styled(format!("{:>w$}", if hidden.0 > 0 { "◂" } else { "" }, w = gutter - 1), muted),
+                Line::styled(if header_rule { "─".repeat(gutter) } else { String::new() }, muted),
+            ])),
+            Cell::from(match layout {
+                TableLayout::Compact => "│",
+                _ if header_rule => "│\n┼",
+                _ => "│\n│",
+            })
+            .style(muted),
+        ];
+        for &i in &visible {
+            let at_cursor = i == self.res_col && !self.res_rows.is_empty();
+            let (name_style, suffix_style) = match (at_cursor, focused) {
+                (true, true) => (Style::new().bold().fg(th.on_badge).bg(th.accent), Style::new().fg(th.on_badge).bg(th.accent)),
+                (true, false) => (Style::new().bold().fg(th.accent).underlined(), muted),
+                _ => (Style::new().bold().fg(th.accent), muted),
+            };
+            let mut suffix = suffix(i);
+            if hidden.1 > 0 && Some(&i) == visible.last() {
+                suffix = format!("{suffix} ▸").trim_start().to_string();
+            }
+            let mut lines = vec![header_line(&t.headers[i], &suffix, widths[i], pad, numeric(i), name_style, suffix_style)];
+            match layout {
+                TableLayout::Clean | TableLayout::Minimal => lines.push(Line::styled("─".repeat(widths[i] + 2 * pad), muted)),
+                TableLayout::Compact => {}
+                _ => lines.push(Line::styled(text(kinds.get(i).map_or("", |c| c.0.as_str()), widths[i], false), muted.italic())),
+            }
+            let s = sep(i);
+            let divider = match layout {
+                TableLayout::Compact => s.to_string(),
+                _ if header_rule => format!("{s}\n{}", joint(s, false)),
+                _ => format!("{s}\n{s}"),
+            };
+            header_cells.extend([Cell::from(Text::from(lines)), Cell::from(divider).style(muted)]);
         }
-        let header = Row::new(header_cells).height(2).style(Style::new().bg(theme::get().header_bg));
+        let header_bg = if header_rule { Style::new() } else { Style::new().bg(th.header_bg) };
+        let header = Row::new(header_cells).height(head_h).style(header_bg);
         let end = (self.res_off + height).min(self.res_rows.len());
         let rows = (self.res_off.min(end)..end).map(|i| {
-            let style = if i % 2 == 1 { Style::new().bg(theme::get().stripe_bg) } else { Style::new() };
-            Row::new(row_cells(&t.rows[self.res_rows[i]], self.res_rows[i] + 1)).style(style)
+            let striped = matches!(layout, TableLayout::Clean | TableLayout::Boxed) && i % 2 == 1;
+            let style = if striped { Style::new().bg(th.stripe_bg) } else { Style::new() };
+            Row::new(row_cells(&t.rows[self.res_rows[i]], self.res_rows[i] + 1, i == self.res_sel)).height(row_h as u16).style(style)
         });
         let mut constraints = vec![Constraint::Length(gutter as u16), Constraint::Length(1)];
-        for w in &widths[cols..last] {
-            constraints.extend([Constraint::Length(*w as u16 + 2), Constraint::Length(1)]);
+        for &i in &visible {
+            constraints.extend([Constraint::Length((widths[i] + 2 * pad) as u16), Constraint::Length(sep_w(i) as u16)]);
         }
 
-        let pos = if self.res_rows.is_empty() { 0 } else { self.res_sel + 1 };
-        let more = if self.result().is_some_and(|r| r.more) { "+" } else { "" };
-        let mut title = format!("{pos}/{}{more} · {} cols ", self.res_rows.len(), t.headers.len());
+        let rows_text = match self.result().is_some_and(|r| r.more) {
+            true => format!("first {} rows (more not loaded)", group_digits(self.res_rows.len())),
+            false => format!("{} rows", group_digits(self.res_rows.len())),
+        };
+        let mut info = format!("· {rows_text} · {n} cols ");
+        if frozen > 0 {
+            info += &format!("· {frozen} frozen ");
+        }
         if hidden != (0, 0) {
-            title += &format!(
-                "· {}{}–{} shown{} ",
-                if hidden.0 > 0 { "◂ " } else { "" },
-                cols + 1,
-                last,
-                if hidden.1 > 0 { format!(" ▸ {} more (l/$)", hidden.1) } else { String::new() }
-            );
+            info += &format!("· {}–{} of {n} shown ", first + 1, last);
         }
+        let block = Block::bordered().title(self.results_title(info)).title_bottom(self.results_footer()).border_style(border(focused));
+        let mut table = TableWidget::new(rows, constraints).header(header).block(block).column_spacing(0);
+        let mut state = TableState::default();
+        if !self.res_rows.is_empty() {
+            // A crosshair: the cursor row, a tint down the cursor column, the cell itself. Unfocused, a quieter cursor stays.
+            table = table.row_highlight_style(Style::new().bg(th.row_bg));
+            table = match focused {
+                true => table.column_highlight_style(Style::new().bg(column_tint(th))).cell_highlight_style(Style::new().reversed().bold()),
+                false => table.cell_highlight_style(Style::new().bold()),
+            };
+            let col = visible.iter().position(|&i| i == self.res_col).unwrap_or(0);
+            state.select_cell(Some((self.res_sel - self.res_off, 2 + 2 * col)));
+        }
+        f.render_stateful_widget(table, area, &mut state);
+        if self.res_rows.len() > height {
+            let mut bar = ScrollbarState::new(self.res_rows.len()).position(self.res_sel);
+            let track = area.inner(Margin { vertical: 1, horizontal: 0 });
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight).track_symbol(Some("│")).style(muted);
+            f.render_stateful_widget(scrollbar, track, &mut bar);
+        }
+    }
+
+    /// The results title: the result tabs when a script made several, then `info` and the filter.
+    fn results_title(&self, mut info: String) -> Line<'static> {
         if self.res_filtering || !self.res_filter.is_empty() {
-            title += &format!("/{} ", self.res_filter);
+            info += &format!("· /{} ", self.res_filter);
         }
-        if let Some((c, asc)) = self.sort {
-            title += &format!("· sorted by {} {} ", t.headers[c], if asc { "↑" } else { "↓" });
-        }
-        let title = if self.results.len() > 1 {
+        if self.results.len() > 1 {
             let mut spans: Vec<Span> = self
                 .results
                 .iter()
@@ -4898,17 +5347,73 @@ impl App {
                     if i == self.res_tab { label.bold().reversed() } else { label.fg(theme::get().muted) }
                 })
                 .collect();
-            spans.push(format!(" {title}").into());
+            spans.push(format!(" {info}").into());
             Line::from(spans)
         } else {
-            Line::from(format!(" Results {title}"))
-        };
-        let block = Block::bordered().title(title).border_style(border(focused));
-        let mut table = TableWidget::new(rows, constraints).header(header).block(block).column_spacing(0);
+            Line::from(format!(" Results {info}"))
+        }
+    }
+
+    /// The bottom border: where the cursor is, the cursor column's full type, and the sort.
+    fn results_footer(&self) -> Line<'static> {
+        let t = self.table();
+        let Some(name) = t.headers.get(self.res_col) else { return Line::default() };
+        let more = if self.result().is_some_and(|r| r.more) { "+" } else { "" };
+        let pos = if self.res_rows.is_empty() { 0 } else { self.res_sel + 1 };
+        let ty = self.result().and_then(|r| r.kinds.get(self.res_col)).map_or("", |k| k.0.as_str());
+        let mut text =
+            format!(" row {}/{}{more} · col {}/{} {name} {ty} ", group_digits(pos), group_digits(self.res_rows.len()), self.res_col + 1, t.headers.len());
+        if let Some((c, asc)) = self.sort {
+            text += &format!("· sorted by {} {} ", t.headers.get(c).map_or("", String::as_str), if asc { "↑" } else { "↓" });
+        }
+        Line::styled(text, Style::new().fg(theme::get().muted))
+    }
+
+    /// The record layout: the cursor row as one field per line, name, type and value; j/k move between fields, h/l between rows.
+    fn draw_record(&mut self, f: &mut Frame, area: Rect, focused: bool) {
+        let current = self.results.get(self.res_tab);
+        let t = current.map_or(&NO_TABLE, |r| &r.table);
+        let kinds = current.map_or(&[][..], |r| &r.kinds);
+        let n = t.headers.len();
+        let th = theme::get();
+        self.res_sel = self.res_sel.min(self.res_rows.len().saturating_sub(1));
+        self.res_col = self.res_col.min(n.saturating_sub(1));
+        let height = (area.height.saturating_sub(2) as usize).max(1);
+        self.res_height = height;
+        // Scroll the fields so the cursor field is on screen.
+        if self.res_col < self.res_col_off {
+            self.res_col_off = self.res_col;
+        } else if self.res_col >= self.res_col_off + height {
+            self.res_col_off = self.res_col + 1 - height;
+        }
+        let name_w = t.headers.iter().map(|h| h.width()).max().unwrap_or(0).clamp(4, 30);
+        let type_w = kinds.iter().map(|k| k.0.width()).max().unwrap_or(0).min(16);
+        let value_w = (area.width as usize).saturating_sub(2 + name_w + type_w + 6).max(4);
+        let record = self.res_rows.get(self.res_sel).map(|&r| &t.rows[r]);
+        let fmt = self.settings.number_format;
+        let rows = (self.res_col_off..n.min(self.res_col_off + height)).map(|i| {
+            let kind = kinds.get(i).map_or(ValueKind::Other, |c| c.1);
+            let v = record.map_or("", |r| r[i].as_str());
+            let numeric = matches!(kind, ValueKind::Integer | ValueKind::Float | ValueKind::Decimal);
+            let id = t.headers[i].eq_ignore_ascii_case("id") || t.headers[i].to_ascii_lowercase().ends_with("_id");
+            let shown = show_value(v, kind, (fmt && numeric && !id).then_some(0));
+            let style = if v == db::NULL { Style::new().fg(th.muted) } else { kind_style(kind, v) };
+            Row::new(vec![
+                Cell::from(fit_cell(&t.headers[i], name_w, false)).style(Style::new().fg(th.accent).bold()),
+                Cell::from(fit_cell(kinds.get(i).map_or("", |c| c.0.as_str()), type_w, false)).style(Style::new().fg(th.muted).italic()),
+                Cell::from(fit_cell(&shown, value_w, false)).style(style),
+            ])
+        });
+        let constraints = [Constraint::Length(name_w as u16 + 2), Constraint::Length(type_w as u16 + 2), Constraint::Min(0)];
+        let pos = if self.res_rows.is_empty() { 0 } else { self.res_sel + 1 };
+        let more = if self.result().is_some_and(|r| r.more) { "+" } else { "" };
+        let info = format!("record {pos}/{}{more} · field {}/{n} · h/l row, j/k field ", self.res_rows.len(), self.res_col + 1);
+        let block = Block::bordered().title(self.results_title(info)).border_style(border(focused));
+        let mut table = TableWidget::new(rows, constraints).block(block).column_spacing(1);
         let mut state = TableState::default();
-        if focused && !self.res_rows.is_empty() {
-            table = table.row_highlight_style(Style::new().bg(theme::get().row_bg)).cell_highlight_style(Style::new().reversed().bold());
-            state.select_cell(Some((self.res_sel - self.res_off, 2 + 2 * (self.res_col - cols))));
+        if focused && record.is_some() {
+            table = table.row_highlight_style(Style::new().bg(th.row_bg)).cell_highlight_style(Style::new().reversed().bold());
+            state.select_cell(Some((self.res_col - self.res_col_off, 2)));
         }
         f.render_stateful_widget(table, area, &mut state);
     }
@@ -5281,7 +5786,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-fn draw_menu(f: &mut Frame, area: Rect, (title, items): Menu) {
+fn draw_menu(f: &mut Frame, area: Rect, (title, items): (&str, &[(&str, &str)])) {
     // Each row is " {key:>5} → {label}" plus the two borders.
     let w = items.iter().map(|(k, l)| k.chars().count().max(5) + 4 + l.chars().count()).max().unwrap_or(20).max(24) as u16 + 2;
     let h = items.len() as u16 + 2;
@@ -5404,6 +5909,34 @@ fn rewrite_lines(e: &mut TextArea<'static>, f: impl FnOnce(&mut Vec<String>)) {
     e.move_cursor(CursorMove::Jump(row as u16, col as u16));
 }
 
+/// The open and close chars `c` stands for when surrounding; any other char wraps both sides.
+fn surround_pair(c: char) -> (char, char) {
+    match c {
+        '(' | ')' | 'b' => ('(', ')'),
+        '[' | ']' => ('[', ']'),
+        '{' | '}' | 'B' => ('{', '}'),
+        '<' | '>' => ('<', '>'),
+        _ => (c, c),
+    }
+}
+
+/// Puts `new` around the char range [s, e), or with `old` first removes the chars at s and e - 1.
+fn surround(lines: &mut [String], s: (usize, usize), e: (usize, usize), old: bool, new: Option<(char, char)>) {
+    let mut at = |(r, c): (usize, usize), ch: Option<char>| {
+        let mut l: Vec<char> = lines[r].chars().collect();
+        if old {
+            l.remove(c);
+        }
+        if let Some(ch) = ch {
+            l.insert(c, ch);
+        }
+        lines[r] = l.into_iter().collect();
+    };
+    // The end first, so s stays put.
+    at(if old { (e.0, e.1 - 1) } else { e }, new.map(|p| p.1));
+    at(s, new.map(|p| p.0));
+}
+
 fn toggle_comment(lines: &mut [String]) {
     let filled = |l: &&mut String| !l.trim().is_empty();
     let commented = lines.iter_mut().filter(filled).all(|l| l.trim_start().starts_with("--"));
@@ -5506,8 +6039,11 @@ fn text_object(line: &[char], col: usize, obj: char, around: bool) -> Option<(us
             Some((s, e))
         }
         '"' | '\'' | '`' => {
-            let s = (0..=col).rev().find(|&i| line[i] == obj)?;
-            let e = (s + 1..line.len()).find(|&i| line[i] == obj)?;
+            // Like vim: quotes pair up from the line start, and a cursor before any pair takes the next one.
+            let q: Vec<usize> = (0..line.len()).filter(|&i| line[i] == obj).collect();
+            let n = q.iter().take_while(|&&i| i < col).count();
+            let k = if q.get(n) == Some(&col) || n % 2 == 0 { n - n % 2 } else { n - 1 };
+            let (s, e) = (*q.get(k)?, *q.get(k + 1)?);
             Some(if around { (s, e + 1) } else { (s + 1, e) })
         }
         '(' | ')' | 'b' => pair('(', ')'),
@@ -5574,6 +6110,16 @@ fn clear(f: &mut Frame, r: Rect) {
     f.render_widget(Block::new().style(base_style()), r);
 }
 
+/// ratatui counts \r, \t etc. as one column and writes them raw, so the terminal moves its cursor
+/// and leaves stray text over other panes. Whatever text they came from, show them as spaces.
+fn scrub_controls(buf: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buf.content {
+        if cell.symbol().contains(char::is_control) {
+            cell.set_symbol(" ");
+        }
+    }
+}
+
 fn border(focused: bool) -> Style {
     if focused { Style::new().fg(theme::get().accent).add_modifier(Modifier::BOLD) } else { Style::new().fg(theme::get().muted) }
 }
@@ -5589,7 +6135,10 @@ fn tab_label(i: usize, sql: &str) -> String {
 pub fn table_text<'a>(headers: &'a [String], rows: impl Iterator<Item = &'a Vec<String>>, fmt: char) -> Option<String> {
     Some(match fmt {
         'c' => {
-            let field = |v: &String| if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.clone() };
+            let field = |v: &String| {
+                let v = db::shown(v);
+                if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.to_string() }
+            };
             std::iter::once(headers).chain(rows.map(Vec::as_slice)).map(|r| r.iter().map(field).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join("\n")
                 + "\n"
         }
@@ -5598,7 +6147,7 @@ pub fn table_text<'a>(headers: &'a [String], rows: impl Iterator<Item = &'a Vec<
                 .map(|r| {
                     let m = headers.iter().zip(r).map(|(h, v)| {
                         let v = match v.as_str() {
-                            "NULL" => serde_json::Value::Null,
+                            db::NULL => serde_json::Value::Null,
                             v => (v.parse::<i64>().ok().map(serde_json::Number::from))
                                 .or_else(|| v.parse::<f64>().ok().and_then(serde_json::Number::from_f64))
                                 .map_or(serde_json::Value::String(v.into()), serde_json::Value::Number),
@@ -5611,7 +6160,7 @@ pub fn table_text<'a>(headers: &'a [String], rows: impl Iterator<Item = &'a Vec<
             serde_json::to_string_pretty(&objs).ok()?
         }
         'm' => {
-            let line = |r: &[String]| format!("| {} |", r.iter().map(|v| v.replace('|', "\\|").replace('\n', " ")).collect::<Vec<_>>().join(" | "));
+            let line = |r: &[String]| format!("| {} |", r.iter().map(|v| db::shown(v).replace('|', "\\|").replace('\n', " ")).collect::<Vec<_>>().join(" | "));
             let sep = format!("|{}|", vec!["---"; headers.len()].join("|"));
             std::iter::once(line(headers)).chain([sep]).chain(rows.map(|r| line(r))).collect::<Vec<_>>().join("\n") + "\n"
         }
@@ -5632,21 +6181,161 @@ fn select_source(sql: &str, dialect: &str) -> Option<Option<(Option<String>, Str
     Some(Some((t.schema.as_ref().map(|i| i.name.clone()), t.name.name.clone())))
 }
 
+/// How the results grid is drawn (`t` cycles, saved in settings.json).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TableLayout {
+    /// The default: no lines between columns, the type as a glyph after the name, a rule under the header.
+    Clean,
+    /// Lines between columns, column types under the names, zebra stripes.
+    Boxed,
+    /// Standard plus a line between rows.
+    Grid,
+    /// No vertical lines; a rule under the names, like psql.
+    Minimal,
+    /// Names only, no padding or stripes: the most data per screen.
+    Compact,
+    /// One row at a time, a field per line (psql's \x).
+    Record,
+}
+
+impl TableLayout {
+    const ALL: [TableLayout; 6] = [TableLayout::Clean, TableLayout::Boxed, TableLayout::Grid, TableLayout::Minimal, TableLayout::Compact, TableLayout::Record];
+
+    fn name(self) -> &'static str {
+        ["clean", "boxed", "grid", "minimal", "compact", "record"][self as usize]
+    }
+
+    /// `standard` was boxed's name before clean became the default.
+    fn parse(name: &str) -> TableLayout {
+        match name {
+            "standard" => TableLayout::Boxed,
+            _ => TableLayout::ALL.into_iter().find(|l| l.name() == name).unwrap_or(TableLayout::Clean),
+        }
+    }
+
+    fn next(self) -> TableLayout {
+        TableLayout::ALL[(self as usize + 1) % TableLayout::ALL.len()]
+    }
+}
+
+/// A number for the grid: thousands separators, and the fraction padded to `frac` places so points line up.
+/// None for anything that isn't a plain decimal number (1e9, NaN, inf), which is shown as is.
+fn show_number(v: &str, frac: usize) -> Option<String> {
+    let (sign, rest) = v.strip_prefix('-').map_or(("", v), |r| ("-", r));
+    let (int, dec) = rest.split_once('.').map_or((rest, None), |(i, d)| (i, Some(d)));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if int.is_empty() || !digits(int) || dec.is_some_and(|d| !digits(d)) {
+        return None;
+    }
+    let mut out = sign.to_string();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    match dec {
+        Some(d) => Some(format!("{out}.{d}{}", " ".repeat(frac.saturating_sub(d.len())))),
+        None if frac > 0 => Some(out + &" ".repeat(frac + 1)),
+        None => Some(out),
+    }
+}
+
+/// A value as the grid shows it: ∅ for NULL, ✓ / ✗ before booleans, numbers grouped with their fraction padded
+/// to `frac` places when `frac` is given.
+fn show_value(v: &str, kind: ValueKind, frac: Option<usize>) -> String {
+    if v == db::NULL {
+        return "∅".into();
+    }
+    match (kind, frac) {
+        (ValueKind::Bool, _) if matches!(v, "true" | "t") => format!("✓ {v}"),
+        (ValueKind::Bool, _) if matches!(v, "false" | "f") => format!("✗ {v}"),
+        (_, Some(frac)) => show_number(v, frac).unwrap_or_else(|| v.to_string()),
+        _ => v.to_string(),
+    }
+}
+
+/// A short mark for a column's type in the clean header, like harlequin's: # int, ## bigint, #.# decimal, s text...
+fn type_glyph(kind: ValueKind, label: &str) -> &'static str {
+    use ValueKind::*;
+    let label = label.to_ascii_lowercase();
+    match kind {
+        Integer if ["big", "int8", "long", "huge"].iter().any(|b| label.contains(b)) => "##",
+        Integer => "#",
+        Float | Decimal => "#.#",
+        Text => "s",
+        Bool => "t/f",
+        Date => "d",
+        Time => "t",
+        Timestamp if label.contains("tz") || label.contains("zone") || label.contains("offset") => "tz",
+        Timestamp => "ts",
+        Interval => "|-|",
+        Uuid => "uid",
+        Json => "{j}",
+        Nested if label.contains('[') || label.contains("list") || label.contains("array") => "[]",
+        Nested => "{}",
+        Binary => "0b",
+        Other => "",
+    }
+}
+
+/// A header cell: the name in `name_style`, then the muted `suffix` (type glyph, sort mark), cut and padded to
+/// `w` like a value, right-aligned over numbers.
+fn header_line(name: &str, suffix: &str, w: usize, pad: usize, right: bool, name_style: Style, suffix_style: Style) -> Line<'static> {
+    let suffix_w = if suffix.is_empty() { 0 } else { suffix.width() + 1 };
+    let name = fit_cell(name, w.saturating_sub(suffix_w).max(1), false).trim().to_string();
+    let fill = " ".repeat(w.saturating_sub(name.width() + suffix_w));
+    let pad = " ".repeat(pad);
+    let mut spans = vec![Span::styled(pad.clone(), suffix_style)];
+    if right {
+        spans.push(Span::styled(fill.clone(), suffix_style));
+    }
+    spans.push(Span::styled(name, name_style));
+    if !suffix.is_empty() {
+        spans.push(Span::styled(format!(" {suffix}"), suffix_style));
+    }
+    if !right {
+        spans.push(Span::styled(fill, suffix_style));
+    }
+    spans.push(Span::styled(pad, suffix_style));
+    Line::from(spans)
+}
+
+/// The tint down the cursor column: halfway between the background and the cursor row's.
+fn column_tint(th: &theme::Theme) -> ratatui::style::Color {
+    use ratatui::style::Color::Rgb;
+    match (th.bg, th.row_bg) {
+        (Rgb(r1, g1, b1), Rgb(r2, g2, b2)) => {
+            Rgb(((r1 as u16 + r2 as u16) / 2) as u8, ((g1 as u16 + g2 as u16) / 2) as u8, ((b1 as u16 + b2 as u16) / 2) as u8)
+        }
+        _ => th.stripe_bg,
+    }
+}
+
+/// 1204 -> 1,204.
+fn group_digits(n: usize) -> String {
+    show_number(&n.to_string(), 0).unwrap_or_default()
+}
+
 /// A cell's text in exactly `w` terminal columns plus a space each side: cut with … or padded, by display width,
 /// so wide characters (CJK, emoji) keep the columns aligned.
 fn fit_cell(s: &str, w: usize, right: bool) -> String {
     use unicode_width::UnicodeWidthChar;
-    let mut s = s.replace(['\n', '\r', '\t'], " ");
-    if s.width() > w {
+    // A multi-line value shows its first line, then …⏎.
+    let (first, more) = s.split_once('\n').map_or((s, false), |(a, _)| (a, true));
+    let mut s = first.replace(['\r', '\t'], " ");
+    let mark = if more { "…⏎" } else { "…" };
+    if more || s.width() > w {
+        let room = w.saturating_sub(mark.width());
         let mut used = 0;
         let kept: String = s
             .chars()
             .take_while(|c| {
                 used += c.width().unwrap_or(0);
-                used < w
+                used <= room
             })
             .collect();
-        s = kept + "…";
+        s = kept + mark;
     }
     let pad = " ".repeat(w.saturating_sub(s.width()));
     if right { format!(" {pad}{s} ") } else { format!(" {s}{pad} ") }
@@ -5788,6 +6477,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shows_values_and_types_for_the_clean_grid() {
+        assert_eq!(show_value(db::NULL, ValueKind::Text, None), "∅");
+        assert_eq!(show_value("NULL", ValueKind::Text, None), "NULL", "the text NULL stays text");
+        assert_eq!(show_value("true", ValueKind::Bool, None), "✓ true");
+        assert_eq!(show_value("f", ValueKind::Bool, None), "✗ f");
+        assert_eq!(show_value("1234.5", ValueKind::Decimal, Some(2)), "1,234.5 ");
+        assert_eq!(show_value("1234", ValueKind::Integer, None), "1234", "ids aren't grouped");
+        assert_eq!(type_glyph(ValueKind::Integer, "bigint"), "##");
+        assert_eq!(type_glyph(ValueKind::Timestamp, "timestamp with time zone"), "tz");
+        assert_eq!(type_glyph(ValueKind::Nested, "integer[]"), "[]");
+        assert_eq!(group_digits(1204), "1,204");
+    }
+
+    #[test]
+    fn formats_numbers_for_the_grid() {
+        assert_eq!(show_number("1234567", 0).as_deref(), Some("1,234,567"));
+        assert_eq!(show_number("-1234.5", 3).as_deref(), Some("-1,234.5  "));
+        assert_eq!(show_number("12", 2).as_deref(), Some("12   "), "an integer in a decimal column lines up too");
+        assert_eq!(show_number("999", 0).as_deref(), Some("999"));
+        for raw in ["1e9", "NaN", "-inf", "", "1.2.3", "abc"] {
+            assert_eq!(show_number(raw, 0), None, "{raw}");
+        }
+        assert_eq!(TableLayout::parse("grid").next().name(), "minimal");
+        assert_eq!(TableLayout::parse("nonsense"), TableLayout::Clean);
+        assert_eq!(TableLayout::parse("standard"), TableLayout::Boxed);
+    }
+
+    #[test]
     fn cells_fit_by_display_width() {
         assert_eq!(fit_cell("ab", 4, false), " ab   ");
         assert_eq!(fit_cell("42", 4, true), "   42 ");
@@ -5795,6 +6512,8 @@ mod tests {
             assert_eq!(fit_cell(text, w, false).width(), w + 2, "{text} in {w}");
         }
         assert_eq!(fit_cell("東京都庁", 5, false), " 東京… ");
+        assert_eq!(fit_cell("one\ntwo", 8, false), " one…⏎    ");
+        assert_eq!(fit_cell("a long first line\nmore", 8, false), " a long…⏎ ");
     }
 
     #[test]
@@ -6004,6 +6723,88 @@ mod tests {
     }
 
     #[test]
+    fn leader_keys_group_runs_editor_keys() {
+        let mut app = App::new(vec![]);
+        app.focus(Pane::Results);
+        app.editor_area = Rect::new(0, 0, 80, 20);
+        app.set_query("select test");
+        app.mode = Mode::Normal;
+        app.editor.move_cursor(CursorMove::Jump(0, 8));
+        press(&mut app, " kw'");
+        assert_eq!(app.editor.lines(), ["select 'test'"]);
+        press(&mut app, " kd'");
+        assert_eq!(app.editor.lines(), ["select test"]);
+        press(&mut app, " kjsel");
+        assert!(app.flash.is_some());
+        // Your own mapping shows next to the built-in keys.
+        let file = [("normal".to_string(), [("s".to_string(), "ysiw".to_string())].into())].into();
+        app.keymap = crate::keymap::Keymap::from_file(file).0;
+        app.pending = Some(Pending::Group('k'));
+        assert_eq!(app.menu_label("w", "Surround word…  ysiw"), "Surround word…  s · ysiw");
+        assert_eq!(app.menu_label("j", "Jump to a match…  ,f"), "Jump to a match…  ,f");
+        app.pending = None;
+        // Every entry's keys parse.
+        assert!(KEYS_GROUP.iter().all(|g| g.2.is_empty() || crate::keymap::parse(g.2).is_ok()));
+    }
+
+    #[test]
+    fn flash_jump_with_labels() {
+        let mut app = App::new(vec![]);
+        app.focus(Pane::Query);
+        app.editor_area = Rect::new(0, 0, 80, 20);
+        app.set_query("x foo y Foo z foo\nfood");
+        app.mode = Mode::Normal;
+        press(&mut app, "gg0,ffoo");
+        // Nearest first; d is no label because "food" goes on with it.
+        assert_eq!(app.flash_targets(), [((0, 2), 'a'), ((0, 8), 's'), ((0, 14), 'f'), ((1, 0), 'g')]);
+        press(&mut app, "s");
+        assert_eq!((app.editor.cursor(), app.flash.is_none()), ((0, 8), true));
+        press(&mut app, ",ffood");
+        assert_eq!(app.flash_targets(), [((1, 0), 'a')]);
+        press(&mut app, "<Esc>");
+        assert_eq!((app.editor.cursor(), app.flash.is_none()), ((0, 8), true));
+        // , alone still repeats f/t backwards, then the next key acts.
+        app.set_query("a,b,c");
+        press(&mut app, "0f,;,l");
+        assert_eq!(app.editor.cursor(), (0, 2));
+    }
+
+    #[test]
+    fn surround_like_vim_surround() {
+        let mut app = App::new(vec![]);
+        app.focus(Pane::Query);
+        let run = |app: &mut App, text: &str, keys: &str| {
+            app.set_query(text);
+            app.mode = Mode::Normal;
+            press(app, "gg0");
+            press(app, keys);
+            app.editor.lines().join("\n")
+        };
+        assert_eq!(run(&mut app, "select id", "wysiw)"), "select (id)");
+        assert_eq!(run(&mut app, "select id", "yss\""), "\"select id\"");
+        assert_eq!(run(&mut app, "count(x)", "fxds("), "countx");
+        assert_eq!(run(&mut app, "a 'b c'", "fbds'"), "a b c");
+        assert_eq!(run(&mut app, "a (b c)", "fbcs(\""), "a \"b c\"");
+        assert_eq!(run(&mut app, "a 'b c'", "fbcs'\""), "a \"b c\"");
+        // From before the quotes, or on either quote, as in vim.
+        assert_eq!(run(&mut app, "x = 'b' and 'c'", "ds'"), "x = b and 'c'");
+        assert_eq!(run(&mut app, "x = 'b' and 'c'", "f'ds'"), "x = b and 'c'");
+        assert_eq!(run(&mut app, "x = 'b' and 'c'", "f';ds'"), "x = b and 'c'");
+        assert_eq!(run(&mut app, "x = 'b' and 'c'", "fads'"), "x = 'b' and c");
+        assert_eq!(run(&mut app, "x = 'b'", "ci'z"), "x = 'z'");
+        assert_eq!(run(&mut app, "f(\n  x\n)", "jcs(["), "f[\n  x\n]");
+        assert_eq!(run(&mut app, "abc def", "veS]"), "[abc] def");
+        assert_eq!(app.mode, Mode::Normal);
+        press(&mut app, "u");
+        assert_eq!(app.editor.lines().join(""), "abc def");
+        // A one-key mapping to ysiw still waits for the pair char.
+        let file = [("normal".to_string(), [("s".to_string(), "ysiw".to_string())].into())].into();
+        app.keymap = crate::keymap::Keymap::from_file(file).0;
+        assert_eq!(run(&mut app, "test", "s'"), "'test'");
+        assert_eq!(run(&mut app, "ab cd ef gh", "veeeS'"), "'ab cd ef' gh");
+    }
+
+    #[test]
     fn live_templates_and_postfix_like_datagrip() {
         let mut app = App::new(vec![("m".into(), ":memory:".into())]);
         app.connect(0);
@@ -6168,6 +6969,23 @@ mod tests {
         app.on_paste("items\tid\tnvarchar(100)".into());
         let Some(Popup::TableForm(form)) = &app.popup else { panic!("form closed") };
         assert_eq!((form.table.as_str(), form.cols[0].name.as_str(), form.cols[0].ty.as_str()), ("items", "id", "nvarchar(100)"));
+    }
+
+    #[test]
+    fn pasted_carriage_returns_split_lines() {
+        let mut app = App::new(vec![]);
+        (app.pane, app.mode) = (Pane::Query, Mode::Insert);
+        app.on_paste("with r as (\r  select 1\r\n)\rselect * from r".into());
+        assert_eq!(app.editor.lines(), ["with r as (", "  select 1", ")", "select * from r"]);
+    }
+
+    #[test]
+    fn control_chars_never_reach_the_terminal() {
+        let mut app = App::new(vec![]);
+        app.editor = TextArea::new(vec!["select 1\rfrom\tx".into()]);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(!term.backend().buffer().content.iter().any(|c| c.symbol().contains(char::is_control)));
     }
 
     #[test]
