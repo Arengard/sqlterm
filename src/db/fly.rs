@@ -22,6 +22,19 @@ pub struct FlySqlite {
 /// Opens `fly+sqlite://app/path[?mode=rw]`.
 pub fn connect(target: &str) -> Result<(RemoteSqlite<FlySqlite>, Vec<String>)> {
     let rest = target.strip_prefix("fly+sqlite://").context("use fly+sqlite://app/path/to/file.db")?;
+    let (db, note) = open(rest, false)?;
+    Ok((RemoteSqlite(db), vec![note]))
+}
+
+/// Opens `fly+duckdb://app/path`: the SQLite file, read-only, through the machine's duckdb CLI, so queries are DuckDB SQL.
+pub fn connect_duckdb(target: &str) -> Result<(FlyDuck, Vec<String>)> {
+    let rest = target.strip_prefix("fly+duckdb://").context("use fly+duckdb://app/path/to/file.db")?;
+    let (db, note) = open(rest, true)?;
+    let path = format!("/{}", rest.split_once('?').unwrap_or((rest, "")).0.split_once('/').map_or("", |(_, p)| p));
+    Ok((FlyDuck { db, path }, vec![note]))
+}
+
+fn open(rest: &str, duck: bool) -> Result<(FlySqlite, String)> {
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let rw = query.split('&').any(|kv| kv == "mode=rw");
     let Some((app, path)) = rest.split_once('/') else { bail!("use fly+sqlite://app/path/to/file.db, e.g. fly+sqlite://my-app/data/app.db") };
@@ -33,18 +46,87 @@ pub fn connect(target: &str) -> Result<(RemoteSqlite<FlySqlite>, Vec<String>)> {
     if path.contains(['\'', '\\', '"', '$', '`']) || path.contains("..") {
         bail!("the database path {path:?} has characters sqlterm won't pass to a remote shell");
     }
+    let rw = rw && !duck;
     let flag = if rw { "" } else { "-readonly " };
     let mut cmd = Command::new("fly");
-    cmd.args(["ssh", "console", "-a", app, "-C", &format!("sh -c 'exec sqlite3 {flag}{path} 2>&1'")]);
-    let db = FlySqlite::spawn(cmd).map_err(|e| {
+    // duckdb runs in /tmp so it can't drop files next to the database.
+    let shell = if duck { "cd /tmp && exec duckdb".to_string() } else { format!("exec sqlite3 {flag}{path}") };
+    cmd.args(["ssh", "console", "-a", app, "-C", &format!("sh -c '{shell} 2>&1'")]);
+    let mut db = FlySqlite::spawn(cmd).map_err(|e| {
         if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             anyhow::anyhow!("fly+sqlite needs the fly CLI (flyctl) installed and logged in")
         } else {
             e
         }
     })?;
+    // Wait up to 5 s for locks the app holds, rather than failing at once.
+    db.run(if duck { "" } else { ".timeout 5000" }).context("connecting")?;
+    if duck {
+        // Own objects go in memory; names not found there fall through to the SQLite file.
+        db.run(&format!("ATTACH '{path}' AS db (TYPE sqlite, READ_ONLY);\nUSE memory;\nSET search_path = 'memory.main,db.main';"))
+            .context("attaching the database in duckdb")?;
+        // DuckDB re-parses a SQLite view's SQL and hands SQLite back text it can't read; sqlite_query runs the body as written.
+        let views = db.run(&format!("SELECT name, sql FROM sqlite_scan('{path}', 'sqlite_master') WHERE type = 'view'"))?;
+        for v in views.rows {
+            if let Some(body) = view_body(&v[1]) {
+                db.run(&format!("CREATE VIEW memory.main.{} AS FROM sqlite_query('db', {})", super::ident(&v[0]), super::lit(body)))
+                    .with_context(|| format!("view {}", v[0]))?;
+            }
+        }
+    }
     let note = if rw { format!("{app}: full access, writes go to the live database") } else { format!("{app}: read-only") };
-    Ok((RemoteSqlite(db), vec![note]))
+    Ok((db, note))
+}
+
+/// The query of a `CREATE VIEW name [(cols)] AS query` statement.
+fn view_body(sql: &str) -> Option<&str> {
+    let lower = sql.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    // The first standalone AS; view names here are plain identifiers.
+    let at = lower.match_indices("as").map(|(i, _)| i).find(|&i| {
+        let edge = |c: u8| c.is_ascii_whitespace() || c == b')' || c == b'"';
+        i > 0 && edge(b[i - 1]) && b.get(i + 2).is_some_and(|&c| c.is_ascii_whitespace() || c == b'(')
+    })?;
+    Some(sql[at + 2..].trim())
+}
+
+/// A Fly SQLite file seen through DuckDB. Listing reads sqlite_master raw: DuckDB's own catalog fails on a view it can't prepare.
+pub struct FlyDuck {
+    db: FlySqlite,
+    path: String,
+}
+
+impl super::Db for FlyDuck {
+    fn query(&mut self, sql: &str) -> Result<Table> {
+        self.db.run(sql)
+    }
+
+    fn canceller(&self) -> Option<Canceller> {
+        self.db.canceller()
+    }
+
+    fn sql_dialect(&self) -> Option<&'static str> {
+        Some("duckdb")
+    }
+
+    fn object_queries(&self) -> Vec<String> {
+        vec![format!(
+            "SELECT type, 'main', name FROM sqlite_scan('{}', 'sqlite_master') WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY 3",
+            self.path
+        )]
+    }
+
+    fn columns(&mut self, _schema: &str, table: &str) -> Result<Vec<(String, String)>> {
+        super::sqlite::columns(self, table)
+    }
+
+    fn object_ddl(&mut self, _kind: super::Kind, _schema: &str, name: &str) -> Result<String> {
+        super::ddl_text(self.query(&format!("SELECT sql FROM sqlite_scan('{}', 'sqlite_master') WHERE name = {}", self.path, super::lit(name)))?)
+    }
+
+    fn primary_key(&mut self, _schema: &str, table: &str) -> Result<Vec<String>> {
+        super::sqlite::primary_key(self, table)
+    }
 }
 
 impl FlySqlite {
@@ -63,8 +145,7 @@ impl FlySqlite {
         let (Some(stdin), Some(out)) = (child.stdin.take(), child.stdout.take()) else { bail!("couldn't talk to sqlite3") };
         let nonce = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
         let mut db = FlySqlite { child, stdin, out: BufReader::new(out), stderr, nonce, n: 0 };
-        // Wait up to 5 s for locks the app holds, rather than failing at once.
-        db.run(".mode quote\n.headers on\n.timeout 5000").context("connecting")?;
+        db.run(".mode quote\n.headers on").context("connecting")?;
         Ok(db)
     }
 
@@ -322,5 +403,12 @@ mod tests {
         assert!(connect("fly+sqlite://my app/data/x.db").is_err());
         assert!(connect("fly+sqlite://app/data/x'.db").is_err());
         assert!(connect("fly+sqlite://app").is_err());
+    }
+
+    #[test]
+    fn view_body_skips_the_header() {
+        assert_eq!(view_body("CREATE VIEW v AS\nSELECT 1 AS a"), Some("SELECT 1 AS a"));
+        assert_eq!(view_body("create view \"has as\"(x) as select 2"), Some("select 2"));
+        assert_eq!(view_body("CREATE VIEW basis AS SELECT 3"), Some("SELECT 3"));
     }
 }

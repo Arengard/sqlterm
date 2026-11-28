@@ -872,6 +872,10 @@ pub fn open_with_notes(target: &str) -> Result<(Box<dyn Db>, Vec<String>)> {
             let (db, notes) = fly::connect(target)?;
             return Ok((Box::new(db), notes));
         }
+        "fly+duckdb" => {
+            let (db, notes) = fly::connect_duckdb(target)?;
+            return Ok((Box::new(db), notes));
+        }
         "surrealdb" | "surrealdbs" | "surreal" => Some(Box::new(http::Surreal::connect(target)?)),
         "databricks" => Some(Box::new(http::Databricks::connect(target)?)),
         "bigquery" => Some(Box::new(http::BigQuery::connect(target)?)),
