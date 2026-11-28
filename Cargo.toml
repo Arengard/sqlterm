@@ -1,6 +1,6 @@
 [package]
 name = "sqlterm"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 
 [dependencies]
@@ -9,7 +9,7 @@ arboard = "3.7.0"
 base64 = "0.22.1"
 chrono = "0.4.45"
 dirs = "7.0.0"
-duckdb = { version = "1.20000.2", features = ["bundled"] }
+duckdb = { version = "1.20001.0", features = ["bundled"] }
 futures-util = { version = "0.3.34", default-features = false }
 keyring = "4.2.0"
 mysql = { version = "28.0.4", features = ["native-tls"] }

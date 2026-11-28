@@ -149,13 +149,14 @@ impl Pending {
                     ("k", "Go up (query)"),
                     ("m", "Maximize"),
                     ("e", "Toggle explorer"),
+                    ("d", "Close split"),
                 ],
             ),
             Pending::Group('q') => ("+quit", &[("q", "Quit")]),
             Pending::Group('u') => ("+ui", &[("C", "Colorscheme…"), ("t", "Table layout (next)"), ("v", "Toggle vim mode"), ("k", "Keymaps…")]),
             Pending::Group('x') => ("+export", EXPORT_MENU.as_slice()),
             Pending::Group('k') => ("+keys", KEYS_MENU.as_slice()),
-            Pending::Window => ("Window", &[("h", "Left"), ("j", "Down"), ("k", "Up"), ("l", "Right"), ("w", "Next"), ("o", "Maximize")]),
+            Pending::Window => ("Window", &[("h", "Left"), ("j", "Down"), ("k", "Up"), ("l", "Right"), ("w", "Next"), ("o", "Maximize"), ("q", "Close split")]),
             Pending::G => ("g", &[("g", "First line"), ("c", "Comment…"), ("r", "Run query"), ("s", "Run statement at cursor")]),
             Pending::Gc => ("Comment", &[("c", "Toggle line comment")]),
             Pending::Comma => (",", &[("f", "Jump to a match (flash)"), ("other", "Repeat f/t backwards")]),
@@ -650,7 +651,27 @@ struct QItem {
     sql: String,
 }
 
+/// The other half of a `vs` split: its own query and results, swapped into `App` while it has focus.
+#[derive(Default)]
+struct Side {
+    editor: TextArea<'static>,
+    editor_top: (u16, u16),
+    doc_name: Option<String>,
+    replaced: Option<Vec<String>>,
+    results: Vec<ResultSet>,
+    res_tab: usize,
+    res_rows: Vec<usize>,
+    res_sel: usize,
+    res_off: usize,
+    res_col: usize,
+    res_col_off: usize,
+    error: Option<String>,
+    sort: Option<(usize, bool)>,
+}
+
 struct App {
+    /// `vs`: the inactive side, and whether the active one is the right half.
+    split: Option<(Side, bool)>,
     conns: Vec<Conn>,
     active: Option<usize>,
     db: Option<Box<dyn Db>>,
@@ -786,7 +807,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Blank,
             H::Text("Moving between panes"),
             H::Key("ctrl+h/j/k/l", "Go to the pane on the left, below, above or on the right. Not in insert mode."),
-            H::Key("ctrl+w h/j/k/l", "The same, vim style. ctrl+w w goes to the next pane. ctrl+w o maximizes."),
+            H::Key("ctrl+w h/j/k/l", "The same, vim style. ctrl+w w goes to the next pane. ctrl+w o maximizes. ctrl+w q closes the focused side of a split."),
+            H::Key("v s", "Split the query and results in two, side by side. ctrl+w h/l moves between them, ctrl+w q or space w d closes the focused one."),
             H::Key("e  q  r", "Go to the explorer, query editor or results. In the query editor only q works, since e and r are vim keys there."),
             H::Key("alt+e/q/r", "The same jumps from any mode, insert mode included."),
             H::Key("tab  shift+tab", "Go to the next or previous pane. Not in insert mode."),
@@ -1275,6 +1297,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("space w k", "Go from the results to the query editor."),
             H::Key("space w m", "Maximize the pane, or restore it."),
             H::Key("space w e", "Show or hide the explorer."),
+            H::Key("space w d", "Close the focused side of a split (vs in the editor splits query and results side by side)."),
             H::Blank,
             H::Text("+export (results to a file)"),
             H::Key("space x c", "CSV."),
@@ -1584,6 +1607,7 @@ impl App {
             tree_sel: 0,
             tree_filter: String::new(),
             tree_filtering: false,
+            split: None,
             editor: TextArea::default(),
             editor_area: Rect::default(),
             editor_top: (0, 0),
@@ -2035,6 +2059,11 @@ impl App {
     }
 
     fn set_query(&mut self, sql: &str) {
+        // In a split, a new query fills the blank side rather than replacing the other one.
+        let blank = |e: &TextArea| e.lines().iter().all(|l| l.trim().is_empty());
+        if !sql.is_empty() && !blank(&self.editor) && self.split.as_ref().is_some_and(|(s, _)| blank(&s.editor)) {
+            self.swap_side();
+        }
         self.editor = TextArea::new(sql.lines().map(String::from).collect());
         self.editor_top = (0, 0);
         self.editor.move_cursor(CursorMove::Bottom);
@@ -2247,7 +2276,39 @@ impl App {
     }
 
     /// Spatial pane moves: explorer is left, query top-right, results bottom-right.
+    /// Swaps the inactive split side into `App`; refused while a query runs, since its result lands on the active side.
+    fn swap_side(&mut self) -> bool {
+        if self.running.is_some() {
+            self.status = Err("wait for the query to finish".into());
+            return false;
+        }
+        let Some((s, right)) = &mut self.split else { return false };
+        std::mem::swap(&mut self.editor, &mut s.editor);
+        std::mem::swap(&mut self.editor_top, &mut s.editor_top);
+        std::mem::swap(&mut self.doc_name, &mut s.doc_name);
+        std::mem::swap(&mut self.replaced, &mut s.replaced);
+        std::mem::swap(&mut self.results, &mut s.results);
+        std::mem::swap(&mut self.res_tab, &mut s.res_tab);
+        std::mem::swap(&mut self.res_rows, &mut s.res_rows);
+        std::mem::swap(&mut self.res_sel, &mut s.res_sel);
+        std::mem::swap(&mut self.res_off, &mut s.res_off);
+        std::mem::swap(&mut self.res_col, &mut s.res_col);
+        std::mem::swap(&mut self.res_col_off, &mut s.res_col_off);
+        std::mem::swap(&mut self.error, &mut s.error);
+        std::mem::swap(&mut self.sort, &mut s.sort);
+        *right = !*right;
+        (self.completion, self.flash) = (None, None);
+        true
+    }
+
     fn move_window(&mut self, dir: char) {
+        match (dir, self.split.as_ref().map(|s| s.1), self.pane) {
+            ('l', Some(false), Pane::Query | Pane::Results) | ('h', Some(true), Pane::Query | Pane::Results) => {
+                self.swap_side();
+                return;
+            }
+            _ => {}
+        }
         let to = match (dir, self.pane) {
             ('h', Pane::Query | Pane::Results) => Pane::Explorer,
             ('l', Pane::Explorer) => Pane::Query,
@@ -2364,6 +2425,7 @@ impl App {
                 ('w', 'h' | 'j' | 'k' | 'l') => self.move_window(c),
                 ('w', 'm') => self.maximized = !self.maximized,
                 ('w', 'e') => self.toggle_explorer(),
+                ('w', 'd' | 'q') if self.split.is_some() && self.swap_side() => self.split = None,
                 ('q', 'q') => self.quit = true,
                 _ => {}
             },
@@ -2371,6 +2433,8 @@ impl App {
                 'h' | 'j' | 'k' | 'l' => self.move_window(c),
                 'w' => self.on_global(KeyEvent::from(KeyCode::Tab)),
                 'o' => self.maximized = !self.maximized,
+                // Closes the focused split side, keeping the other.
+                'q' | 'c' if self.split.is_some() && self.swap_side() => self.split = None,
                 _ => {}
             },
             Pending::G => match c {
@@ -3728,6 +3792,14 @@ impl App {
             KeyCode::Char('v') if !line => self.editor.cancel_selection(),
             KeyCode::Char('V') if line => self.editor.cancel_selection(),
             KeyCode::Char('v') => self.mode = Mode::Visual,
+            // `vs`: split the query and results side by side, focusing the new empty right half.
+            KeyCode::Char('s') if !line && self.split.is_none() && self.running.is_none() => {
+                self.editor.cancel_selection();
+                self.mode = Mode::Normal;
+                self.split = Some((Side::default(), false));
+                self.swap_side();
+                return true;
+            }
             KeyCode::Char('V') => {
                 // From v, the line the selection started on is the end the cursor isn't on.
                 let cur = self.editor.cursor().0;
@@ -4744,9 +4816,27 @@ impl App {
             } else {
                 main
             };
-            let [ed, res] = Layout::vertical([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(right);
-            self.draw_editor(f, ed);
-            self.draw_results(f, res);
+            let halves = |area| Layout::vertical([Constraint::Percentage(35), Constraint::Percentage(65)]).areas::<2>(area);
+            if let Some(right_active) = self.split.as_ref().map(|s| s.1) {
+                let [l, r] = Layout::horizontal([Constraint::Percentage(50); 2]).areas(right);
+                let (active, other) = if right_active { (r, l) } else { (l, r) };
+                // The inactive side draws first, unfocused, so the active one's areas and widths are what stay.
+                let (pane, running) = (self.pane, self.running.take());
+                self.pane = Pane::Explorer;
+                self.swap_side();
+                let [ed, res] = halves(other);
+                self.draw_editor(f, ed);
+                self.draw_results(f, res);
+                self.swap_side();
+                (self.pane, self.running) = (pane, running);
+                let [ed, res] = halves(active);
+                self.draw_editor(f, ed);
+                self.draw_results(f, res);
+            } else {
+                let [ed, res] = halves(right);
+                self.draw_editor(f, ed);
+                self.draw_results(f, res);
+            }
         }
         self.draw_completion(f);
         self.draw_status(f, status);
