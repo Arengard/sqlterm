@@ -2192,7 +2192,17 @@ impl App {
 
     // ---- keys ----
 
-    fn on_key(&mut self, key: KeyEvent) {
+    fn on_key(&mut self, mut key: KeyEvent) {
+        // Windows consoles can report ctrl+letter as the raw control char (ctrl+l = '\x0c') or uppercase; fold back to 'l'.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && let KeyCode::Char(c) = key.code
+        {
+            if (c as u32) < 0x20 {
+                key.code = KeyCode::Char((c as u8 + 0x60) as char);
+            } else if c.is_ascii_uppercase() && !key.modifiers.contains(KeyModifiers::SHIFT) {
+                key.code = KeyCode::Char(c.to_ascii_lowercase());
+            }
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('q') {
             self.quit = true;
