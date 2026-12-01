@@ -436,6 +436,22 @@ pub trait Db: Send {
         None
     }
 
+    /// Loads every chunk `next` yields in one bulk operation; None (before calling `next`) where there's none.
+    fn bulk_stream(&mut self, _table: &str, _types: &[String], _next: &mut dyn FnMut() -> Option<Vec<Vec<String>>>) -> Option<Result<()>> {
+        None
+    }
+
+    /// Runs a query and hands its rows to `f` in chunks of up to `chunk`, all of them (no row limit).
+    /// Drivers that can stream override this, so copying a table never holds all of it in memory.
+    fn query_each(&mut self, sql: &str, chunk: usize, f: &mut dyn FnMut(Vec<Vec<String>>) -> Result<()>) -> Result<()> {
+        let mut rows = self.query(sql)?.rows;
+        while !rows.is_empty() {
+            let rest = rows.split_off(rows.len().min(chunk));
+            f(std::mem::replace(&mut rows, rest))?;
+        }
+        Ok(())
+    }
+
     /// Databases on this server a table in `schema` can be moved to.
     fn move_targets(&mut self, _schema: &str) -> Result<Vec<String>> {
         bail!("moving a table to another database works on SQL Server, MySQL and MariaDB")
@@ -1083,6 +1099,23 @@ impl Db for duckdb::Connection {
         }
         Ok(Table { headers, rows: out, types })
     }
+
+    fn query_each(&mut self, sql: &str, chunk: usize, f: &mut dyn FnMut(Vec<Vec<String>>) -> Result<()>) -> Result<()> {
+        let mut stmt = self.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        let n = rows.as_ref().map_or(0, |s| s.column_count());
+        let mut buf = Vec::with_capacity(chunk);
+        while let Some(r) = rows.next()? {
+            buf.push((0..n).map(|i| r.get::<_, duckdb::types::Value>(i).map(fmt_duck)).collect::<Result<_, _>>()?);
+            if buf.len() == chunk {
+                f(std::mem::take(&mut buf))?;
+            }
+        }
+        if !buf.is_empty() {
+            f(buf)?;
+        }
+        Ok(())
+    }
 }
 
 fn fmt_duck(v: duckdb::types::Value) -> String {
@@ -1151,6 +1184,23 @@ impl Db for rusqlite::Connection {
             out.push((0..headers.len()).map(|i| r.get_ref(i).map(fmt_sqlite)).collect::<Result<_, _>>()?);
         }
         Ok(Table { headers, rows: out, types })
+    }
+
+    fn query_each(&mut self, sql: &str, chunk: usize, f: &mut dyn FnMut(Vec<Vec<String>>) -> Result<()>) -> Result<()> {
+        let mut stmt = self.prepare(sql)?;
+        let n = stmt.column_count();
+        let mut rows = stmt.query([])?;
+        let mut buf = Vec::with_capacity(chunk);
+        while let Some(r) = rows.next()? {
+            buf.push((0..n).map(|i| r.get_ref(i).map(fmt_sqlite)).collect::<Result<_, _>>()?);
+            if buf.len() == chunk {
+                f(std::mem::take(&mut buf))?;
+            }
+        }
+        if !buf.is_empty() {
+            f(buf)?;
+        }
+        Ok(())
     }
 
     fn object_queries(&self) -> Vec<String> {
@@ -1256,6 +1306,93 @@ impl Pg {
         let tls = postgres_native_tls::MakeTlsConnector::new(tls);
         Ok(Pg { client: postgres::Client::connect(&url, tls.clone())?, tls })
     }
+
+    /// A single read-only query streamed through COPY, so only the kept rows are read into memory and the server
+    /// stops once there are enough (simple_query buffers the whole result: 22 s and ~4 GB for 10M rows).
+    /// None when the statement isn't a plain query, and simple_query runs it as before.
+    fn copy_query(&mut self, sql: &str) -> Result<Option<Table>> {
+        use std::io::BufRead;
+        let Some(body) = plain_query(sql) else { return Ok(None) };
+        let body = body.as_str();
+        let st = self.client.prepare(body)?;
+        let headers: Vec<String> = st.columns().iter().map(|c| c.name().to_string()).collect();
+        let types = st.columns().iter().map(|c| c.type_().name().to_string()).collect();
+        if headers.is_empty() {
+            return Ok(None);
+        }
+        // Inside an open transaction a cancel would abort it, so there the rest is read and dropped instead.
+        let in_tx = self
+            .client
+            .simple_query("SELECT now() <> statement_timestamp()")?
+            .iter()
+            .any(|m| matches!(m, postgres::SimpleQueryMessage::Row(r) if r.get(0) == Some("t")));
+        let keep = rows_to_keep();
+        let mut rows = vec![];
+        let mut cancelled = false;
+        let token = self.client.cancel_token();
+        {
+            let mut reader = self.client.copy_out(&format!("COPY ({body}) TO STDOUT"))?;
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) if cancelled => break,
+                    Err(e) => return Err(e.into()),
+                }
+                if rows.len() < keep {
+                    let text = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line)).into_owned();
+                    rows.push(text.split('\t').map(copy_text_value).collect());
+                } else if !in_tx && !cancelled {
+                    cancelled = true;
+                    _ = token.cancel_query(self.tls.clone());
+                }
+            }
+        }
+        Ok(Some(Table { headers, rows, types }))
+    }
+}
+
+/// The statement when `sql` is one read-only query (no INTO, DML, or FOR UPDATE/XML), without its semicolon.
+fn plain_query(sql: &str) -> Option<String> {
+    let stmts: Vec<String> = split_statements(sql).into_iter().map(|(_, s)| s).filter(|s| !is_blank_sql(s)).collect();
+    let [stmt] = stmts.as_slice() else { return None };
+    let body = stmt.trim().trim_end_matches(';').trim_end();
+    let lower = body.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    let plain = matches!(words.first(), Some(&("select" | "values" | "table" | "with")))
+        && !words.iter().any(|w| matches!(*w, "into" | "insert" | "update" | "delete" | "merge" | "for" | "exec" | "execute"));
+    plain.then(|| body.to_string())
+}
+
+/// One field of COPY's text format, as simple_query would show it.
+fn copy_text_value(field: &str) -> String {
+    if field == "\\N" {
+        return NULL.to_string();
+    }
+    if !field.contains('\\') {
+        return field.to_string();
+    }
+    let mut out = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('v') => out.push('\u{b}'),
+            Some(o) => out.push(o),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Rewrites `sslmode=verify-ca|verify-full`, which the driver doesn't parse, to `require`.
@@ -1283,33 +1420,41 @@ impl Db for Pg {
     }
 
     /// COPY FROM STDIN in text format: one statement, no SQL to parse per row.
-    fn bulk_load(&mut self, table: &str, _types: &[String], rows: &[Vec<String>]) -> Option<Result<()>> {
+    fn bulk_load(&mut self, table: &str, types: &[String], rows: &[Vec<String>]) -> Option<Result<()>> {
+        let mut once = Some(rows.to_vec());
+        self.bulk_stream(table, types, &mut || once.take())
+    }
+
+    /// One COPY for every chunk, so a streamed copy pays its round-trips once.
+    fn bulk_stream(&mut self, table: &str, _types: &[String], next: &mut dyn FnMut() -> Option<Vec<Vec<String>>>) -> Option<Result<()>> {
         use std::io::Write;
         let mut load = || -> Result<()> {
             let mut w = self.client.copy_in(&format!("COPY {} FROM STDIN", ident(table)))?;
             let mut line = String::new();
-            for r in rows {
-                line.clear();
-                for (i, v) in r.iter().enumerate() {
-                    if i > 0 {
-                        line.push('\t');
-                    }
-                    if v == NULL {
-                        line.push_str("\\N");
-                    } else {
-                        for c in v.chars() {
-                            match c {
-                                '\\' => line.push_str("\\\\"),
-                                '\t' => line.push_str("\\t"),
-                                '\n' => line.push_str("\\n"),
-                                '\r' => line.push_str("\\r"),
-                                c => line.push(c),
+            while let Some(rows) = next() {
+                for r in &rows {
+                    line.clear();
+                    for (i, v) in r.iter().enumerate() {
+                        if i > 0 {
+                            line.push('\t');
+                        }
+                        if v == NULL {
+                            line.push_str("\\N");
+                        } else {
+                            for c in v.chars() {
+                                match c {
+                                    '\\' => line.push_str("\\\\"),
+                                    '\t' => line.push_str("\\t"),
+                                    '\n' => line.push_str("\\n"),
+                                    '\r' => line.push_str("\\r"),
+                                    c => line.push(c),
+                                }
                             }
                         }
                     }
+                    line.push('\n');
+                    w.write_all(line.as_bytes())?;
                 }
-                line.push('\n');
-                w.write_all(line.as_bytes())?;
             }
             w.finish()?;
             Ok(())
@@ -1357,6 +1502,35 @@ impl Db for Pg {
         ]
     }
 
+    fn query_each(&mut self, sql: &str, chunk: usize, f: &mut dyn FnMut(Vec<Vec<String>>) -> Result<()>) -> Result<()> {
+        use std::io::BufRead;
+        let Some(body) = plain_query(sql) else {
+            let mut rows = self.query(sql)?.rows;
+            while !rows.is_empty() {
+                let rest = rows.split_off(rows.len().min(chunk));
+                f(std::mem::replace(&mut rows, rest))?;
+            }
+            return Ok(());
+        };
+        let mut reader = self.client.copy_out(&format!("COPY ({body}) TO STDOUT"))?;
+        let (mut buf, mut line) = (Vec::with_capacity(chunk), Vec::new());
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line)).into_owned();
+            buf.push(text.split('\t').map(copy_text_value).collect());
+            if buf.len() == chunk {
+                f(std::mem::take(&mut buf))?;
+            }
+        }
+        if !buf.is_empty() {
+            f(buf)?;
+        }
+        Ok(())
+    }
+
     fn canceller(&self) -> Option<Canceller> {
         let (token, tls) = (self.client.cancel_token(), self.tls.clone());
         Some(Box::new(move || _ = token.cancel_query(tls.clone())))
@@ -1387,6 +1561,9 @@ impl Db for Pg {
     }
 
     fn query(&mut self, sql: &str) -> Result<Table> {
+        if let Some(t) = self.copy_query(sql)? {
+            return Ok(t);
+        }
         use postgres::SimpleQueryMessage as M;
         // simple_query runs every statement; show the last result set (like psql -c).
         let mut table = None;
@@ -1438,6 +1615,29 @@ struct Mssql {
 }
 
 impl Mssql {
+    fn run(&mut self, sql: &str) -> Result<Table> {
+        let Mssql { rt, client } = self;
+        rt.block_on(async {
+            let mut stream = client.simple_query(sql).await?;
+            let Some(cols) = stream.columns().await? else {
+                stream.into_results().await?;
+                return Ok(Table::status("OK".into()));
+            };
+            let headers = cols.iter().map(|c| c.name().to_string()).collect();
+            let types = cols.iter().map(|c| format!("{:?}", c.column_type()).to_lowercase()).collect();
+            use futures_util::TryStreamExt;
+            // Read every row so the connection is ready for the next query, but keep only the first ones.
+            let mut rows = vec![];
+            let mut stream = stream.into_row_stream();
+            while let Some(r) = stream.try_next().await? {
+                if rows.len() < rows_to_keep() {
+                    rows.push(r.cells().map(|(_, d)| fmt_mssql(d)).collect());
+                }
+            }
+            Ok(Table { headers, rows, types })
+        })
+    }
+
     /// Accepts the JDBC-style string, e.g.
     /// `sqlserver://localhost:1433;user=sa;password=...;databaseName=master;trustServerCertificate=true`.
     fn connect(url: &str) -> Result<Mssql> {
@@ -1532,26 +1732,16 @@ impl Db for Mssql {
     }
 
     fn query(&mut self, sql: &str) -> Result<Table> {
-        let Mssql { rt, client } = self;
-        rt.block_on(async {
-            let mut stream = client.simple_query(sql).await?;
-            let Some(cols) = stream.columns().await? else {
-                stream.into_results().await?;
-                return Ok(Table::status("OK".into()));
-            };
-            let headers = cols.iter().map(|c| c.name().to_string()).collect();
-            let types = cols.iter().map(|c| format!("{:?}", c.column_type()).to_lowercase()).collect();
-            use futures_util::TryStreamExt;
-            // Read every row so the connection is ready for the next query, but keep only the first ones.
-            let mut rows = vec![];
-            let mut stream = stream.into_row_stream();
-            while let Some(r) = stream.try_next().await? {
-                if rows.len() < rows_to_keep() {
-                    rows.push(r.cells().map(|(_, d)| fmt_mssql(d)).collect());
-                }
-            }
-            Ok(Table { headers, rows, types })
-        })
+        // SET ROWCOUNT stops a lone SELECT at the row limit on the server; the driver can't cancel, so without it
+        // every row was read (12 s for 10M). Reset in the same batch, and again if the batch failed part way.
+        let keep = rows_to_keep();
+        let limited =
+            plain_query(sql).filter(|_| keep < usize::MAX && keep <= i32::MAX as usize).map(|q| format!("SET ROWCOUNT {keep};\n{q};\nSET ROWCOUNT 0;"));
+        let out = self.run(limited.as_deref().unwrap_or(sql));
+        if limited.is_some() && out.is_err() {
+            _ = self.run("SET ROWCOUNT 0");
+        }
+        out
     }
 
     fn preview_sql(&self, schema: &str, table: &str) -> String {

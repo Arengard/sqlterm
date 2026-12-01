@@ -221,6 +221,12 @@ impl Db for Tunneled {
     fn bulk_load(&mut self, table: &str, types: &[String], rows: &[Vec<String>]) -> Option<Result<()>> {
         self.db.bulk_load(table, types, rows)
     }
+    fn bulk_stream(&mut self, table: &str, types: &[String], next: &mut dyn FnMut() -> Option<Vec<Vec<String>>>) -> Option<Result<()>> {
+        self.db.bulk_stream(table, types, next)
+    }
+    fn query_each(&mut self, sql: &str, chunk: usize, f: &mut dyn FnMut(Vec<Vec<String>>) -> Result<()>) -> Result<()> {
+        self.db.query_each(sql, chunk, f)
+    }
     fn dialect(&self) -> super::Dialect {
         self.db.dialect()
     }

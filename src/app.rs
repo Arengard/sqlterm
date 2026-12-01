@@ -192,12 +192,8 @@ enum Popup {
         sel: usize,
         before: usize,
     },
-    /// New/edit connection: asks for the name, then the URL.
-    Prompt {
-        input: TextArea<'static>,
-        name: Option<String>,
-        editing: Option<usize>,
-    },
+    /// New/edit connection form.
+    ConnForm(Box<crate::connform::ConnForm>),
     Picker {
         input: TextArea<'static>,
         sel: usize,
@@ -278,8 +274,7 @@ impl Popup {
     /// The text input, for popups that have one.
     fn input_mut(&mut self) -> Option<&mut TextArea<'static>> {
         match self {
-            Popup::Prompt { input, .. }
-            | Popup::Picker { input, .. }
+            Popup::Picker { input, .. }
             | Popup::Finder { input, .. }
             | Popup::Columns { input, .. }
             | Popup::Export { input, .. }
@@ -292,6 +287,7 @@ impl Popup {
             | Popup::Help { .. }
             | Popup::Themes { .. }
             | Popup::TableForm(_)
+            | Popup::ConnForm(_)
             | Popup::MoveTo { .. }
             | Popup::Follow { .. }
             | Popup::Translate { .. } => None,
@@ -624,6 +620,8 @@ struct Completion {
     sel: usize,
     /// Chars before the cursor that the accepted item replaces.
     prefix: usize,
+    /// Esc was pressed with the menu open (vim): hjkl / enter drive the menu from normal mode.
+    nav: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -691,6 +689,13 @@ struct App {
     /// Databases found in Docker and the clouds for the connection picker, filled in from a background thread.
     found: Vec<crate::discover::Found>,
     found_rx: Option<mpsc::Receiver<Vec<crate::discover::Found>>>,
+    /// A connection being opened on a worker thread.
+    connecting: Option<(usize, mpsc::Receiver<Connected>)>,
+    job: Option<Job>,
+    /// Result column sizing (decimal places, wanted widths) for the key it was measured with.
+    res_sizing: Option<(ResSizingKey, Vec<usize>, Vec<usize>)>,
+    /// Bumped whenever the active connection changes.
+    generation: u64,
     expanded: bool,
     objects: Vec<Node>,
     open_folders: BTreeSet<Kind>,
@@ -766,6 +771,8 @@ struct App {
     reselect: Option<(Kind, String, Option<String>)>,
 }
 
+/// SQLTERM_TRACE=file logs each key and how long it took to handle and draw, in µs.
+static TRACE: LazyLock<Option<std::fs::File>> = LazyLock::new(|| std::env::var("SQLTERM_TRACE").ok().and_then(|p| std::fs::File::create(p).ok()));
 const JJ_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// One line of a help page.
@@ -843,7 +850,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("a  n", "In the explorer, add a new connection."),
             H::Key("space d n", "Add a new connection from anywhere."),
             H::Text(
-                "sqlterm asks for a name, then for a URL or file path. It tries to open it and saves it only if that works. If it fails, the error shows at the bottom and the prompt stays open so you can fix it. While typing the URL, ctrl+t tests it without saving.",
+                "A form opens: name, type (←→ to pick PostgreSQL, MySQL, SQL Server, DuckDB, SQLite, ...), then that type's fields (host, port, user, password, database, SSH jump host, options). Other (URL) takes any URL below. tab or ↑↓ move between fields; ctrl+t tests without saving; enter connects and saves only if that works. On failure the error shows and the field it points at turns red. e on a connection edits it in the same form.",
             ),
             H::Blank,
             H::Text("What you can type as the URL or path"),
@@ -1489,6 +1496,10 @@ pub fn run(conns: Vec<(String, String)>, target: Option<(String, String)>) -> Re
             app.conns.len() - 1
         });
         app.connect(i);
+        // Started with a target: wait for it, so a bad URL fails here with its error, before the TUI opens.
+        while app.connecting.is_some() {
+            app.poll_connect(true);
+        }
         anyhow::ensure!(app.db.is_some(), app.status.clone().unwrap_err());
         app.pane = Pane::Query;
     }
@@ -1514,6 +1525,87 @@ pub fn run(conns: Vec<(String, String)>, target: Option<(String, String)>) -> Re
 
 fn err(e: anyhow::Error) -> Result<String, String> {
     Err(db::error_text(&e).replace('\n', " "))
+}
+
+/// Column names per relation for autocomplete, in one round-trip where the database has information_schema.
+fn load_columns(db: &mut dyn Db, objects: &[Node]) -> Vec<(String, Vec<String>)> {
+    let rels: BTreeSet<(&str, &str)> = objects.iter().filter(|n| n.kind.is_relation()).map(|n| (n.schema.as_str(), n.name.as_str())).collect();
+    // One round-trip for the whole schema; a remote 73-table database took 4 s one table at a time.
+    let bulk = db.query("SELECT table_schema, table_name, column_name FROM information_schema.columns ORDER BY table_schema, table_name, ordinal_position");
+    let mut out: Vec<(String, Vec<String>)> = vec![];
+    match bulk {
+        Ok(t) if t.headers.len() == 3 && !t.rows.is_empty() => {
+            for r in t.rows.iter().filter(|r| rels.contains(&(r[0].as_str(), r[1].as_str()))) {
+                match out.last_mut() {
+                    Some((name, cols)) if *name == r[1] => cols.push(r[2].clone()),
+                    _ => out.push((r[1].clone(), vec![r[2].clone()])),
+                }
+            }
+        }
+        // SQLite and others without information_schema: per table, local so fast.
+        _ => {
+            for (schema, name) in rels.iter().take(300) {
+                let cols = db.columns(schema, name).unwrap_or_default();
+                out.push((name.to_string(), cols.into_iter().map(|(c, _)| c).collect()));
+            }
+        }
+    }
+    out
+}
+
+/// What connecting reads before the explorer can show: objects, databases and completion columns.
+struct Schema {
+    objects: Vec<Node>,
+    databases: (Vec<String>, String),
+    columns: Vec<(String, Vec<String>)>,
+}
+
+fn load_schema(db: &mut dyn Db) -> anyhow::Result<Schema> {
+    let objects: Vec<Node> = db.objects()?.into_iter().map(|o| Node { kind: o.kind, schema: o.schema, name: o.name, columns: None, pk: vec![] }).collect();
+    let databases = db.databases().unwrap_or_default();
+    let columns = load_columns(db, &objects);
+    Ok(Schema { objects, databases, columns })
+}
+
+type Connected = anyhow::Result<(Box<dyn Db>, Vec<String>, Schema)>;
+
+type ResSizingKey = (usize, usize, usize, u8, bool, Option<(usize, bool)>, bool);
+
+/// A long value cut to what `cols` columns can show, keeping a line break after the cut so …⏎ still shows.
+/// Short values (under 1 KB, so every number) pass through untouched.
+fn clip(v: &str, cols: usize) -> std::borrow::Cow<'_, str> {
+    use unicode_width::UnicodeWidthChar;
+    if v.len() <= 1024 {
+        return v.into();
+    }
+    let mut used = 0;
+    for (at, c) in v.char_indices() {
+        if c == '\n' {
+            return v.into();
+        }
+        used += if matches!(c, '\r' | '\t') { 1 } else { c.width().unwrap_or(0) };
+        if used > cols {
+            let more = if v[at..].contains('\n') { "\n" } else { "" };
+            return format!("{}{more}", &v[..at]).into();
+        }
+    }
+    v.into()
+}
+
+/// A table's (column, type) pairs and its primary key columns.
+type ColumnsAndKey = (Vec<(String, String)>, Vec<String>);
+
+/// Explorer reads that run on a worker thread with the connection, which comes back with the result.
+enum JobOut {
+    Schema(anyhow::Result<Schema>),
+    /// Table index, its schema and name (to check it's still there), and its columns and primary key.
+    Columns(usize, String, String, anyhow::Result<ColumnsAndKey>),
+}
+
+struct Job {
+    rx: mpsc::Receiver<(Box<dyn Db>, JobOut)>,
+    /// The connection generation it started on; a result for an older one is dropped.
+    generation: u64,
 }
 
 fn input(text: &str) -> TextArea<'static> {
@@ -1647,6 +1739,10 @@ impl App {
             import_plan: vec![],
             help_height: 0,
             reselect: None,
+            connecting: None,
+            job: None,
+            res_sizing: None,
+            generation: 0,
         }
     }
 }
@@ -1655,6 +1751,8 @@ impl App {
     fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         while !self.quit {
             self.poll_query();
+            self.poll_connect(false);
+            self.poll_job(false);
             if let Some(rx) = &self.found_rx {
                 while let Ok(found) = rx.try_recv() {
                     self.found.extend(found);
@@ -1674,7 +1772,14 @@ impl App {
                 } else {
                     for e in batch {
                         match e {
-                            Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
+                            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                                let t0 = std::time::Instant::now();
+                                self.on_key(key);
+                                if let Some(log) = TRACE.as_ref() {
+                                    terminal.draw(|f| self.draw(f))?;
+                                    _ = std::io::Write::write_fmt(&mut &*log, format_args!("{:?}\t{}\n", key.code, t0.elapsed().as_micros()));
+                                }
+                            }
                             Event::Paste(text) => self.on_paste(text),
                             _ => {}
                         }
@@ -1735,16 +1840,102 @@ impl App {
 
     // ---- connections ----
 
+    /// Opens the connection and reads its schema on a worker thread, so slow networks never freeze the screen.
     fn connect(&mut self, i: usize) {
         self.reveal_conn(i);
-        match db::open_with_notes(&crate::secrets::load(&self.conns[i].name, &self.conns[i].url)) {
-            Ok((db, notes)) => self.adopt(i, db, &notes),
-            Err(e) => self.status = err(e),
+        let url = crate::secrets::load(&self.conns[i].name, &self.conns[i].url);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let done: Connected = db::open_with_notes(&url).and_then(|(mut db, notes)| {
+                let s = load_schema(&mut *db)?;
+                Ok((db, notes, s))
+            });
+            _ = tx.send(done);
+        });
+        self.status = Ok(format!("connecting to {}… (esc cancels)", self.conns[i].name));
+        self.connecting = Some((i, rx));
+        if cfg!(test) {
+            // Tests use the connection right away.
+            while self.connecting.is_some() {
+                self.poll_connect(true);
+            }
+        }
+    }
+
+    /// Runs `f` with the connection on a worker thread. False (with the reason in the status bar) when it's busy.
+    fn spawn_job(&mut self, label: &str, f: impl FnOnce(&mut dyn Db) -> JobOut + Send + 'static) -> bool {
+        if self.idle_db().is_none() {
+            return false;
+        }
+        let mut db = self.db.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let out = f(&mut *db);
+            _ = tx.send((db, out));
+        });
+        self.job = Some(Job { rx, generation: self.generation });
+        self.status = Ok(format!("{label}…"));
+        if cfg!(test) {
+            self.poll_job(true);
+        }
+        true
+    }
+
+    fn poll_job(&mut self, wait: bool) {
+        let Some(job) = &self.job else { return };
+        let done = if wait { job.rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected) } else { job.rx.try_recv() };
+        let (db, out) = match done {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.job = None;
+                return;
+            }
+            Ok(d) => d,
+        };
+        let job = self.job.take().unwrap();
+        if job.generation != self.generation || self.db.is_some() {
+            return; // Disconnected or switched meanwhile: drop the old connection.
+        }
+        self.db = Some(db);
+        self.status = Ok(String::new());
+        match out {
+            JobOut::Schema(Ok(s)) => {
+                self.set_schema(s);
+                self.status = Ok("refreshed".into());
+            }
+            JobOut::Columns(t, schema, name, Ok((cols, pk))) => {
+                if let Some(o) = self.objects.get_mut(t).filter(|o| o.schema == schema && o.name == name) {
+                    (o.columns, o.pk) = (Some(cols), pk);
+                }
+            }
+            JobOut::Schema(Err(e)) | JobOut::Columns(.., Err(e)) => self.status = err(e),
+        }
+    }
+
+    fn poll_connect(&mut self, wait: bool) {
+        let Some((i, rx)) = &self.connecting else { return };
+        let i = *i;
+        let done = if wait { rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected) } else { rx.try_recv() };
+        match done {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.connecting = None,
+            Ok(Err(e)) => (self.connecting, self.status) = (None, err(e)),
+            Ok(Ok((db, notes, schema))) => {
+                self.connecting = None;
+                self.disconnect();
+                self.adopt_with(i, db, &notes, Some(schema));
+            }
         }
     }
 
     /// Makes `db` the active connection. `notes` are startup problems (e.g. a failing ~/.duckdbrc line) shown instead of "connected".
     fn adopt(&mut self, i: usize, db: Box<dyn Db>, notes: &[String]) {
+        self.adopt_with(i, db, notes, None);
+    }
+
+    /// adopt, with the schema already read on the connect thread.
+    fn adopt_with(&mut self, i: usize, db: Box<dyn Db>, notes: &[String], schema: Option<Schema>) {
+        self.generation += 1;
         self.quote = db.quote();
         self.sql_dialect = db.sql_dialect();
         self.dialect = db.dialect();
@@ -1752,7 +1943,14 @@ impl App {
         self.active = Some(i);
         self.expanded = true;
         self.open_folders = BTreeSet::from([Kind::Table, Kind::View]);
-        if self.reload_objects() {
+        let ok = match schema {
+            Some(s) => {
+                self.set_schema(s);
+                true
+            }
+            None => self.reload_objects(),
+        };
+        if ok {
             self.select_item(Item::Conn(i));
             self.status = match notes {
                 [] => Ok(format!("connected to {}", self.conns[i].name)),
@@ -1768,12 +1966,9 @@ impl App {
     /// Re-reads the explorer objects. Returns false (with the error in the status bar) on failure.
     fn reload_objects(&mut self) -> bool {
         let Some(db) = self.db.as_mut() else { return false };
-        match db.objects() {
-            Ok(objs) => {
-                self.objects = objs.into_iter().map(|o| Node { kind: o.kind, schema: o.schema, name: o.name, columns: None, pk: vec![] }).collect();
-                self.all_columns = None;
-                self.databases = db.databases().unwrap_or_default();
-                self.tree_sel = self.tree_sel.min(self.tree_items().len().saturating_sub(1));
+        match load_schema(&mut **db) {
+            Ok(s) => {
+                self.set_schema(s);
                 true
             }
             Err(e) => {
@@ -1783,11 +1978,23 @@ impl App {
         }
     }
 
+    fn set_schema(&mut self, s: Schema) {
+        (self.objects, self.databases, self.all_columns) = (s.objects, s.databases, Some(s.columns));
+        self.tree_sel = self.tree_sel.min(self.tree_items().len().saturating_sub(1));
+    }
+
     fn disconnect(&mut self) {
         if let Some(i) = self.active.take() {
             self.status = Ok(format!("disconnected from {}", self.conns[i].name));
         }
-        self.db = None;
+        self.generation += 1;
+        self.job = None;
+        // Closing a network connection can wait on the server; local files close at once, so reopening one never hits its lock.
+        if let Some(db) = self.db.take()
+            && !matches!(db.sql_dialect(), Some("duckdb" | "sqlite"))
+        {
+            std::thread::spawn(move || drop(db));
+        }
         self.objects.clear();
         self.all_columns = None;
         self.databases = Default::default();
@@ -1795,15 +2002,20 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        if self.idle_db().is_some() && self.reload_objects() {
-            self.status = Ok("refreshed".into());
-        }
+        self.spawn_job("refreshing", |db| JobOut::Schema(load_schema(db)));
     }
 
     /// The connection, unless it is busy running a query.
     fn idle_db(&mut self) -> Option<&mut Box<dyn Db>> {
         if self.db.is_none() {
-            self.status = Err(if self.running.is_some() { "busy: a query is running (esc to cancel)" } else { "not connected" }.into());
+            self.status = Err(if self.running.is_some() {
+                "busy: a query is running (esc to cancel)"
+            } else if self.job.is_some() {
+                "busy: still loading"
+            } else {
+                "not connected"
+            }
+            .into());
         }
         self.db.as_mut()
     }
@@ -1820,7 +2032,7 @@ impl App {
     }
 
     fn new_connection(&mut self) {
-        self.popup = Some(Popup::Prompt { input: input(""), name: None, editing: None });
+        self.popup = Some(Popup::ConnForm(Box::new(crate::connform::ConnForm::new("", "", None))));
     }
 
     // ---- query execution ----
@@ -1915,6 +2127,7 @@ impl App {
         // A failed single statement keeps the previous result, as before scripts had tabs.
         if n > 0 {
             let max = self.settings.max_rows;
+            self.res_sizing = None;
             self.results = tables
                 .into_iter()
                 .map(|(sql, mut table)| {
@@ -2193,6 +2406,13 @@ impl App {
     // ---- keys ----
 
     fn on_key(&mut self, mut key: KeyEvent) {
+        if key.code == KeyCode::Esc
+            && let Some((i, _)) = self.connecting.take()
+        {
+            // The worker finishes on its own; its connection is dropped unused.
+            self.status = Ok(format!("cancelled connecting to {}", self.conns[i].name));
+            return;
+        }
         // Windows consoles can report ctrl+letter as the raw control char (ctrl+l = '\x0c') or uppercase; fold back to 'l'.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && let KeyCode::Char(c) = key.code
@@ -2811,7 +3031,8 @@ impl App {
                 }
             }
             Item::Conn(i) if matches!(key.code, KeyCode::Char('e' | 'r')) => {
-                self.popup = Some(Popup::Prompt { input: input(&self.conns[i].name), name: None, editing: Some(i) });
+                let url = crate::secrets::load(&self.conns[i].name, &self.conns[i].url);
+                self.popup = Some(Popup::ConnForm(Box::new(crate::connform::ConnForm::new(&self.conns[i].name, &url, Some(i)))));
             }
             Item::Conn(i) if matches!(key.code, KeyCode::Char('d') | KeyCode::Delete) => {
                 let message = format!("Delete connection {}? (y/n)", self.conns[i].name);
@@ -2859,14 +3080,10 @@ impl App {
             Item::Obj(t) if expand && self.objects[t].kind.is_relation() => {
                 if self.objects[t].columns.take().is_none() {
                     let (schema, name) = (self.objects[t].schema.clone(), self.objects[t].name.clone());
-                    let Some(db) = self.idle_db() else { return true };
-                    match db.columns(&schema, &name) {
-                        Ok(cols) => {
-                            self.objects[t].pk = db.primary_key(&schema, &name).unwrap_or_default();
-                            self.objects[t].columns = Some(cols);
-                        }
-                        Err(e) => self.status = err(e),
-                    }
+                    self.spawn_job("loading columns", move |db| {
+                        let cols = db.columns(&schema, &name).map(|c| (c, db.primary_key(&schema, &name).unwrap_or_default()));
+                        JobOut::Columns(t, schema, name, cols)
+                    });
                 }
             }
             Item::Obj(t) if close => {
@@ -3144,6 +3361,23 @@ impl App {
             }
             return self.on_insert(key);
         }
+        if let Some(c) = self.completion.as_mut().filter(|c| c.nav) {
+            let n = c.items.len();
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => c.sel = (c.sel + 1) % n,
+                KeyCode::Char('k') | KeyCode::Up => c.sel = (c.sel + n - 1) % n,
+                KeyCode::Char('l') | KeyCode::Enter | KeyCode::Tab => {
+                    self.mode = Mode::Insert;
+                    return self.on_insert(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+                }
+                KeyCode::Char('h') | KeyCode::Esc => self.completion = None,
+                _ => {
+                    self.completion = None;
+                    return self.on_normal(key);
+                }
+            }
+            return true;
+        }
         match self.mode {
             Mode::Insert => self.on_insert(key),
             Mode::Visual | Mode::VisualLine => self.on_visual(key),
@@ -3156,7 +3390,7 @@ impl App {
         if let Some(c) = &mut self.completion {
             let n = c.items.len();
             match key.code {
-                KeyCode::Tab => {
+                KeyCode::Tab | KeyCode::Enter => {
                     let (item, kind, prefix) = (c.items[c.sel].clone(), c.kinds[c.sel], c.prefix);
                     self.completion = None;
                     match kind {
@@ -3177,6 +3411,11 @@ impl App {
                 KeyCode::Char('j' | 'n') if ctrl => c.sel = (c.sel + 1) % n,
                 KeyCode::Up => c.sel = (c.sel + n - 1) % n,
                 KeyCode::Char('k' | 'p') if ctrl => c.sel = (c.sel + n - 1) % n,
+                // vim: leave insert but keep the menu, so hjkl / enter drive it.
+                KeyCode::Esc if self.settings.vim => {
+                    c.nav = true;
+                    self.mode = Mode::Normal;
+                }
                 KeyCode::Esc => self.completion = None,
                 _ => return self.insert_key(key),
             }
@@ -3203,7 +3442,7 @@ impl App {
         let line: Vec<char> = self.editor.lines()[row].chars().collect();
         let start = (0..col).rev().take_while(|&i| line[i].is_alphanumeric() || line[i] == '_' || line[i] == '.').last().unwrap_or(col);
         let word: String = line[start..col].iter().collect();
-        if let Some(t) = snippet::TEMPLATES.iter().position(|t| t.abbr == word.to_lowercase() && t.offered(self.dialect)) {
+        if let Some(t) = snippet::TEMPLATES.iter().position(|t| t.abbr == word.to_lowercase() && t.offered(self.dialect, self.sql_dialect == Some("duckdb"))) {
             self.expand_template(t, word.chars().count());
             return true;
         }
@@ -3340,7 +3579,7 @@ impl App {
             snippet::Fill::Complete => columns(self),
             _ => vec![],
         };
-        self.completion = (!items.is_empty()).then(|| Completion { kinds: vec![CItem::Word; items.len()], items, sel: 0, prefix: 0 });
+        self.completion = (!items.is_empty()).then(|| Completion { kinds: vec![CItem::Word; items.len()], items, sel: 0, prefix: 0, nav: false });
     }
 
     /// Takes what was typed into the current variable (copying it to its other spots) and goes to the next or
@@ -3409,13 +3648,7 @@ impl App {
         if self.all_columns.is_none()
             && let Some(db) = self.db.as_mut()
         {
-            // shortcut: loads every relation's columns synchronously on first completion (capped at 300); load in the background for huge schemas.
-            let mut out = vec![];
-            for n in self.objects.iter().filter(|n| n.kind.is_relation()).take(300) {
-                let cols = db.columns(&n.schema, &n.name).unwrap_or_default();
-                out.push((n.name.clone(), cols.into_iter().map(|(name, _)| name).collect()));
-            }
-            self.all_columns = Some(out);
+            self.all_columns = Some(load_columns(&mut **db, &self.objects));
         }
         self.all_columns.as_deref().unwrap_or_default()
     }
@@ -3436,11 +3669,25 @@ impl App {
         let lowercase_kw = prefix.chars().all(|c| !c.is_uppercase());
         let mut cands: Vec<String> = vec![];
         let names: Vec<String> = self.objects.iter().filter(|n| n.kind.is_relation() || n.kind == Kind::Function).map(|n| n.name.clone()).collect();
+        let sql = self.editor.lines().join(" ").to_lowercase();
+        let used: BTreeSet<&str> = sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+        // Aliases: `invoice i` / `invoice as i` makes `i.` complete invoice's columns.
+        let toks: Vec<&str> = sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|t| !t.is_empty()).collect();
+        let is_table = |t: &str| self.objects.iter().any(|o| o.kind.is_relation() && o.name.to_lowercase() == t);
+        let qual = qual.map(|q| {
+            (1..toks.len())
+                .filter(|&i| toks[i] == q)
+                .find_map(|i| [i - 1, i.wrapping_sub(2)].into_iter().find(|&j| j < i && (j + 1 == i || toks[j + 1] == "as") && is_table(toks[j])))
+                .map_or(q.clone(), |j| toks[j].to_string())
+        });
         let index = self.column_index();
+        // Only columns of tables the query names; every table's when it names none yet.
+        let in_query = |t: &String| used.contains(t.to_lowercase().as_str());
+        let any_used = index.iter().any(|(t, _)| in_query(t));
         match &qual {
             Some(q) => cands.extend(index.iter().filter(|(t, _)| t.to_lowercase() == *q).flat_map(|(_, c)| c.iter().cloned())),
             None => {
-                cands.extend(index.iter().flat_map(|(_, c)| c.iter().cloned()));
+                cands.extend(index.iter().filter(|(t, _)| !any_used || in_query(t)).flat_map(|(_, c)| c.iter().cloned()));
                 cands.extend(names);
                 cands.extend(KEYWORDS.iter().map(|k| if lowercase_kw { k.to_lowercase() } else { k.to_string() }));
             }
@@ -3454,7 +3701,9 @@ impl App {
         match &qual {
             None => {
                 let mut ts: Vec<usize> = (0..snippet::TEMPLATES.len())
-                    .filter(|&i| snippet::TEMPLATES[i].abbr.starts_with(&lower) && snippet::TEMPLATES[i].offered(self.dialect))
+                    .filter(|&i| {
+                        snippet::TEMPLATES[i].abbr.starts_with(&lower) && snippet::TEMPLATES[i].offered(self.dialect, self.sql_dialect == Some("duckdb"))
+                    })
                     .collect();
                 ts.sort_by_key(|&i| snippet::TEMPLATES[i].abbr != lower);
                 for i in ts {
@@ -3472,7 +3721,7 @@ impl App {
         }
         kinds.extend(words.iter().map(|_| CItem::Word));
         items.extend(words);
-        (!items.is_empty()).then(|| Completion { items, kinds, sel: 0, prefix: prefix.chars().count() })
+        (!items.is_empty()).then(|| Completion { items, kinds, sel: 0, prefix: prefix.chars().count(), nav: false })
     }
 
     /// Cursor motions shared by normal, visual and operator-pending modes. Returns false if `key` isn't one.
@@ -4087,6 +4336,13 @@ impl App {
 
     /// Bracketed paste: text for the focused input, else dropped files to import.
     fn on_paste(&mut self, text: String) {
+        if let Some(Popup::ConnForm(form)) = &mut self.popup {
+            let f = form.field();
+            if let Some(v) = form.value_mut(f) {
+                v.push_str(text.trim());
+            }
+            return;
+        }
         if let Some(Popup::TableForm(form)) = &mut self.popup {
             // Tabs move between fields as typed; line breaks are dropped.
             for c in text.chars().filter(|c| !matches!(c, '\r' | '\n')) {
@@ -4247,6 +4503,7 @@ impl App {
             KeyCode::Char('x') if self.error.is_some() => self.error = None,
             KeyCode::Char('x') => {
                 self.results.clear();
+                self.res_sizing = None;
                 self.select_tab(0);
             }
             KeyCode::Char('v' | 'V') | KeyCode::Enter => {
@@ -4656,48 +4913,76 @@ impl App {
                     return;
                 }
             }
-            Popup::Prompt { input: inp, name, editing } => {
-                if ctrl && key.code == KeyCode::Char('t') && name.is_some() {
-                    self.status = match db::open_with_notes(inp.lines()[0].trim()) {
-                        Ok(_) => Ok("the connection works (enter saves it)".into()),
-                        Err(e) => err(e),
-                    };
-                } else if key.code != KeyCode::Enter {
-                    inp.input(key);
-                } else {
-                    let text = inp.lines()[0].trim().to_string();
-                    if text.is_empty() {
-                    } else if name.is_none() {
-                        let url = editing.map(|i| crate::secrets::load(&self.conns[i].name, &self.conns[i].url)).unwrap_or_default();
-                        *name = Some(text);
-                        *inp = input(&url);
-                    } else {
-                        // Only store connections that actually open, so typos don't get saved.
-                        match db::open_with_notes(&text) {
-                            Ok((db, notes)) => {
-                                let conn = Conn { name: name.take().unwrap(), url: text, saved: true };
-                                let i = match *editing {
-                                    Some(i) => {
-                                        if let Some(folder) = self.settings.folders.remove(&self.conns[i].name) {
-                                            self.settings.folders.insert(conn.name.clone(), folder);
-                                            self.save_settings();
-                                        }
-                                        self.conns[i] = conn;
-                                        i
-                                    }
-                                    None => {
-                                        self.conns.push(conn);
-                                        self.conns.len() - 1
-                                    }
-                                };
-                                self.save_conns();
-                                self.disconnect();
-                                self.adopt(i, db, &notes);
-                                return;
-                            }
-                            Err(e) => self.status = err(e),
+            Popup::ConnForm(form) => {
+                use crate::connform::Field;
+                let field = form.field();
+                let n = form.fields().len();
+                let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                match key.code {
+                    KeyCode::Tab | KeyCode::Down => form.at = (form.at + 1) % n,
+                    KeyCode::Char('n' | 'j') if ctrl => form.at = (form.at + 1) % n,
+                    KeyCode::BackTab | KeyCode::Up => form.at = (form.at + n - 1) % n,
+                    KeyCode::Char('p' | 'k') if ctrl => form.at = (form.at + n - 1) % n,
+                    KeyCode::Left | KeyCode::Char('h') if field == Field::Type => form.cycle_kind(-1),
+                    KeyCode::Right | KeyCode::Char('l' | ' ') if field == Field::Type => form.cycle_kind(1),
+                    KeyCode::Char('t') if ctrl => {
+                        form.error = None;
+                        match form
+                            .validate()
+                            .map_err(|(f, e)| (Some(f), e))
+                            .and_then(|_| db::open_with_notes(&form.url()).map_err(|e| (Some(form.blame(&format!("{e:#}"))), format!("{e:#}"))))
+                        {
+                            Ok(_) => (form.bad, self.status) = (None, Ok("the connection works (enter saves it)".into())),
+                            Err((f, e)) => (form.bad, form.error) = (f, Some(e)),
                         }
                     }
+                    KeyCode::Enter => {
+                        form.error = None;
+                        if let Err((f, e)) = form.validate() {
+                            (form.bad, form.error) = (Some(f), Some(e));
+                        } else {
+                            let text = form.url();
+                            // Only store connections that actually open, so typos don't get saved.
+                            match db::open_with_notes(&text) {
+                                Ok((db, notes)) => {
+                                    let conn = Conn { name: form.name.trim().to_string(), url: text, saved: true };
+                                    let i = match form.editing {
+                                        Some(i) => {
+                                            if let Some(folder) = self.settings.folders.remove(&self.conns[i].name) {
+                                                self.settings.folders.insert(conn.name.clone(), folder);
+                                                self.save_settings();
+                                            }
+                                            self.conns[i] = conn;
+                                            i
+                                        }
+                                        None => {
+                                            self.conns.push(conn);
+                                            self.conns.len() - 1
+                                        }
+                                    };
+                                    self.save_conns();
+                                    self.disconnect();
+                                    self.adopt(i, db, &notes);
+                                    return;
+                                }
+                                Err(e) => {
+                                    let e = format!("{e:#}");
+                                    (form.bad, form.error) = (Some(form.blame(&e)), Some(e));
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => _ = form.value_mut(field).and_then(|v| v.pop()),
+                    KeyCode::Char('u') if ctrl => _ = form.value_mut(field).map(String::clear),
+                    KeyCode::Char(c) if !ctrl => {
+                        if let Some(v) = form.value_mut(field) {
+                            v.push(if shift { c.to_ascii_uppercase() } else { c });
+                            if form.bad == Some(field) {
+                                form.bad = None;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -4990,7 +5275,7 @@ impl App {
         let title = if self.tree_filtering || !self.tree_filter.is_empty() { format!(" Explorer /{} ", self.tree_filter) } else { " Explorer ".into() };
         let block = Block::bordered().title(title).border_style(border(focused));
         if self.conns.is_empty() {
-            let text = "No connections.\n\nPress a to add one\n(a .duckdb/.sqlite file path,\nor a postgres://, mysql://, sqlserver://... URL),\nor space d c to pick a Docker container.";
+            let text = "No connections.\n\nPress a to add one\n(DuckDB, SQLite, PostgreSQL,\nMySQL, SQL Server, ... or any URL),\nor space d c to pick a Docker container.";
             f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block), area);
             return;
         }
@@ -5219,12 +5504,45 @@ impl App {
         };
         let grouped = |i: usize| fmt && numeric(i) && !is_id(i);
         let sample = || t.rows.iter().take(1000);
-        let frac: Vec<usize> = (0..n)
-            .map(|i| match grouped(i) {
-                true => sample().filter(|r| show_number(&r[i], 0).is_some()).filter_map(|r| r[i].split_once('.').map(|(_, d)| d.len())).max().unwrap_or(0),
-                false => 0,
-            })
-            .collect();
+        let fit_all = current.is_some_and(|r| r.fit);
+        // Sizing scans 1000 rows × every column; it only changes with the result and these settings, so it's cached
+        // (re-measuring made each scroll key cost 9 ms on 200 columns).
+        let key = (t.rows.as_ptr() as usize, t.rows.len(), n, layout as u8, fmt, self.sort, fit_all);
+        let cached = self.res_sizing.as_ref().filter(|(k, ..)| *k == key).map(|(_, f, w)| (f.clone(), w.clone()));
+        let (frac, want) = match cached {
+            Some(fw) => fw,
+            None => {
+                let frac: Vec<usize> = (0..n)
+                    .map(|i| match grouped(i) {
+                        true => {
+                            sample().filter(|r| show_number(&r[i], 0).is_some()).filter_map(|r| r[i].split_once('.').map(|(_, d)| d.len())).max().unwrap_or(0)
+                        }
+                        false => 0,
+                    })
+                    .collect();
+                let show = |i: usize, v: &str| show_value(v, kind(i), grouped(i).then_some(frac[i]));
+                let suffix = |i: usize| {
+                    let glyph = if clean { type_glyph(kind(i), kinds.get(i).map_or("", |c| c.0.as_str())) } else { "" };
+                    let sort = match self.sort {
+                        Some((c, true)) if c == i => "▴",
+                        Some((c, false)) if c == i => "▾",
+                        _ => "",
+                    };
+                    [glyph, sort].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+                };
+                let want: Vec<usize> = (0..n)
+                    .map(|i| {
+                        let label = if types_line { kinds.get(i).map_or(0, |c| c.0.width()) } else { 0 };
+                        let head = t.headers[i].width() + suffix(i).width() + usize::from(!suffix(i).is_empty());
+                        // A multi-line value shows its first line and …⏎.
+                        let shown_w = |v: String| v.split_once('\n').map_or(v.width(), |(a, _)| a.width() + 2);
+                        sample().map(|r| shown_w(show(i, &clip(&r[i], 201)))).chain([head, label]).max().unwrap_or(0).clamp(3, 200)
+                    })
+                    .collect();
+                self.res_sizing = Some((key, frac.clone(), want.clone()));
+                (frac, want)
+            }
+        };
         let show = |i: usize, v: &str| show_value(v, kind(i), grouped(i).then_some(frac[i]));
         // The header's muted suffix: the type glyph (clean), the sort mark.
         let suffix = |i: usize| {
@@ -5238,17 +5556,7 @@ impl App {
         };
         // Size each column from a sample of rows, its header and its type label: at most 30% of the screen
         // (40% at least 20 wide), as wide as its content with =, or as set with < >.
-        let fit_all = current.is_some_and(|r| r.fit);
         let cap = if fit_all { 200 } else { (area.width as usize * 3 / 10).max(20) };
-        let want: Vec<usize> = (0..n)
-            .map(|i| {
-                let label = if types_line { kinds.get(i).map_or(0, |c| c.0.width()) } else { 0 };
-                let head = t.headers[i].width() + suffix(i).width() + usize::from(!suffix(i).is_empty());
-                // A multi-line value shows its first line and …⏎.
-                let shown_w = |v: String| v.split_once('\n').map_or(v.width(), |(a, _)| a.width() + 2);
-                sample().map(|r| shown_w(show(i, &r[i]))).chain([head, label]).max().unwrap_or(0).clamp(3, 200)
-            })
-            .collect();
         let set = |i: usize| current.and_then(|r| r.widths.get(i).copied().flatten());
         let mut widths: Vec<usize> = (0..n).map(|i| set(i).unwrap_or(want[i].min(cap))).collect();
         // Frozen columns stay on the left; the rest scroll so the cursor column is on screen.
@@ -5320,7 +5628,7 @@ impl App {
             for &i in &visible {
                 let v = &values[i];
                 let style = if v == db::NULL { muted } else { kind_style(kind(i), v) };
-                let shown = text(&show(i, v), widths[i], numeric(i));
+                let shown = text(&show(i, &clip(v, widths[i] + 2)), widths[i], numeric(i));
                 // ✓ / ✗ and the …⏎ of multi-line text are muted, the value keeps its color.
                 let spans: Vec<Span> = match shown.find(['✓', '✗']) {
                     Some(at) => {
@@ -5750,16 +6058,50 @@ impl App {
                 clear(f, r);
                 f.render_widget(&*inp, r);
             }
-            Popup::Prompt { input: inp, name, editing } => {
-                let r = centered(area, 80, 3);
-                let verb = if editing.is_some() { "Edit" } else { "New" };
-                let title = match name {
-                    None => format!(" {verb} connection: name "),
-                    Some(n) => format!(" {n}: URL or file path (e.g. data.duckdb, postgres://user:pass@host/db) "),
-                };
-                inp.set_block(boxed(title));
+            Popup::ConnForm(form) => {
+                let t = theme::get();
+                let kind = form.kind();
+                let mut lines = vec![];
+                for (i, fld) in form.fields().into_iter().enumerate() {
+                    let at = i == form.at;
+                    let val = form.value(fld);
+                    let shown = match fld {
+                        crate::connform::Field::Password => "•".repeat(val.chars().count()),
+                        crate::connform::Field::Type => format!("‹ {val} ›"),
+                        _ => val.to_string(),
+                    };
+                    let label = format!("{:>15}  ", fld.label(kind));
+                    let label = if form.bad == Some(fld) {
+                        label.fg(t.error).bold()
+                    } else if at {
+                        label.fg(t.accent).bold()
+                    } else {
+                        label.fg(t.muted)
+                    };
+                    let mut spans = vec![label];
+                    if at {
+                        spans.push(Span::styled(format!("{shown}▏"), Style::new().fg(t.accent).bold()));
+                    } else {
+                        spans.push(shown.into());
+                    }
+                    if val.is_empty() || at {
+                        spans.push(format!("  {}", fld.hint(kind)).fg(t.muted));
+                    }
+                    lines.push(Line::from(spans));
+                }
+                lines.push(Line::default());
+                lines.push(Line::from(vec!["            URL  ".fg(t.muted), conn_name(&form.url()).fg(t.muted)]));
+                lines.push(Line::default());
+                match &form.error {
+                    Some(e) => lines.push(Line::from(e.clone()).fg(t.error)),
+                    None => lines.push(Line::from("tab/↑↓ field · ←→ change type · ctrl+t test · enter connect & save · esc cancel").fg(t.muted)),
+                }
+                let title = if form.editing.is_some() { " Edit connection " } else { " New connection " };
+                let w = area.width.saturating_sub(4).min(100);
+                let h = lines.iter().map(|l| wrap(&l.to_string(), w.saturating_sub(2) as usize).len().max(1) as u16).sum::<u16>() + 2;
+                let r = centered(area, w, h);
                 clear(f, r);
-                f.render_widget(&*inp, r);
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(boxed(title.into())), r);
             }
             Popup::Queries { library, sel, filter, filtering } => {
                 *sel = (*sel).min(queries.len().saturating_sub(1));
@@ -6792,6 +7134,103 @@ mod tests {
         assert_eq!(table_name("Café.parquet"), "caf_");
     }
 
+    /// Dumps the results pane, text and colors, for wide and huge-cell results at several positions and layouts,
+    /// to diff renders between builds: SNAP_DB=file.duckdb SNAP_OUT=out.txt cargo test render_snapshot -- --ignored.
+    #[test]
+    #[ignore]
+    fn render_snapshot() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (Ok(db), Ok(out)) = (std::env::var("SNAP_DB"), std::env::var("SNAP_OUT")) else { return };
+        let mut app = App::new(vec![("w".into(), db)]);
+        app.connect(0);
+        let mut term = Terminal::new(TestBackend::new(200, 50)).unwrap();
+        let mut dump = String::new();
+        for sql in [
+            "select * from wide",
+            "select * from fat",
+            "select i, js || chr(10) || 'more' as js2 from fat",
+            "select 1.5::decimal(10,3) a, 1234567 b, true c, null d",
+        ] {
+            app.execute(Some(sql.into()));
+            while app.running.is_some() {
+                app.poll_query();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            app.focus(Pane::Results);
+            for _layout in 0..5 {
+                for keys in ["", "jjjj", "<C-f>", "G", "gg", "wwwww", "bb", "<"] {
+                    if !keys.is_empty() {
+                        press(&mut app, keys);
+                    }
+                    term.draw(|f| app.draw(f)).unwrap();
+                    let buf = term.backend().buffer();
+                    dump += &format!("== {sql} {:?} {keys}\n", app.layout as u8);
+                    for y in 0..buf.area.height {
+                        for x in 0..buf.area.width {
+                            let c = &buf[(x, y)];
+                            dump += c.symbol();
+                        }
+                        dump += "\n";
+                    }
+                    dump += &format!("{:?}\n", buf.content().iter().map(|c| (c.fg, c.bg, c.modifier)).collect::<Vec<_>>().len());
+                    let styles: Vec<String> = buf.content().iter().map(|c| format!("{:?}{:?}{:?}", c.fg, c.bg, c.modifier)).collect();
+                    dump += &styles.join("|");
+                    dump += "\n";
+                }
+                app.layout = app.layout.next();
+            }
+        }
+        std::fs::write(out, dump).unwrap();
+    }
+
+    /// Writes the results pane in a few themes as HTML, for before/after screenshots: SHOT_OUT=file.html.
+    #[test]
+    #[ignore]
+    fn theme_shots() {
+        use ratatui::{Terminal, backend::TestBackend, style::Color};
+        let Ok(out) = std::env::var("SHOT_OUT") else { return };
+        let css = |c: Color, dflt: &str| match c {
+            Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+            _ => dflt.to_string(),
+        };
+        let mut html = String::from("<html><body style='margin:0;background:#888;font:13px Menlo,monospace'>");
+        for name in ["nord", "solarized-light", "ayu-light"] {
+            theme::set(theme::find(name).unwrap());
+            let mut app = App::new(vec![("m".into(), ":memory:".into())]);
+            app.connect(0);
+            app.focus(Pane::Query);
+            app.set_query("select 1 as id, null as note, -42.5 as delta, true as ok, timestamp '2026-01-02 03:04' as at, 'abc' as name union all select 2, 'x', 7.25, false, null, null union all select 3, null, 1200.0, null, timestamp '2026-02-03 04:05', 'z'");
+            app.execute(None);
+            while app.running.is_some() {
+                app.poll_query();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            app.focus(Pane::Results);
+            press(&mut app, "jl");
+            let mut term = Terminal::new(TestBackend::new(110, 22)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            let t = theme::get();
+            html += &format!("<div style='padding:6px;color:#fff'>{name}</div><pre style='margin:0 0 12px 0;line-height:1.25'>");
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    let c = &buf[(x, y)];
+                    let (mut fg, mut bg) = (css(c.fg, &css(t.fg, "#ddd")), css(c.bg, &css(t.bg, "#111")));
+                    if c.modifier.contains(Modifier::REVERSED) {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    let sym = c.symbol().replace('&', "&amp;").replace('<', "&lt;");
+                    let bold = if c.modifier.contains(Modifier::BOLD) { "font-weight:bold;" } else { "" };
+                    html += &format!("<span style='color:{fg};background:{bg};{bold}'>{sym}</span>");
+                }
+                html += "\n";
+            }
+            html += "</pre>";
+        }
+        theme::set(0);
+        std::fs::write(out, html + "</body></html>").unwrap();
+    }
+
     #[test]
     fn themes_paint_screen_and_popups() {
         use ratatui::{Terminal, backend::TestBackend};
@@ -6902,6 +7341,189 @@ mod tests {
         app.keymap = crate::keymap::Keymap::from_file(file).0;
         assert_eq!(run(&mut app, "test", "s'"), "'test'");
         assert_eq!(run(&mut app, "ab cd ef gh", "veeeS'"), "'ab cd ef' gh");
+    }
+
+    #[test]
+    fn connection_form_builds_tests_and_saves() {
+        let dir = std::env::temp_dir().join(format!("sqlterm-form-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.sqlite");
+        rusqlite::Connection::open(&path).unwrap().execute_batch("create table t(a int)").unwrap();
+        let mut app = App::new(vec![]);
+        app.new_connection();
+        // Postgres with no host: enter names the Host field instead of trying.
+        press(&mut app, "mine<Tab><Right><Right><Tab>");
+        let Some(Popup::ConnForm(form)) = &app.popup else { panic!("form closed") };
+        assert_eq!(form.kind().name, "PostgreSQL");
+        assert_eq!(form.v.port, "5432");
+        let _ = form;
+        press(&mut app, "<CR>");
+        let Some(Popup::ConnForm(form)) = &app.popup else { panic!("form closed") };
+        assert_eq!(form.bad, Some(crate::connform::Field::Host), "{:?}", form.error);
+        // Back to SQLite file, point it at the file: enter connects and saves the URL.
+        press(&mut app, "<S-Tab><Left><Tab>");
+        let Some(Popup::ConnForm(form)) = &mut app.popup else { panic!("form closed") };
+        assert_eq!(form.kind().name, "SQLite file");
+        form.v.path = path.to_string_lossy().into();
+        press(&mut app, "<CR>");
+        assert!(app.popup.is_none(), "{:?}", app.status);
+        let c = app.conns.last().unwrap();
+        assert_eq!((c.name.as_str(), c.url.clone()), ("mine", format!("sqlite://{}", path.display())));
+        assert!(app.objects.iter().any(|o| o.name == "t"));
+        // e reopens it with the same fields.
+        let form = crate::connform::ConnForm::new(&c.name, &c.url, Some(0));
+        assert_eq!((form.kind().name, form.url()), ("SQLite file", c.url.clone()));
+    }
+
+    #[test]
+    fn completion_menu_driven_from_normal_mode() {
+        let mut app = App::new(vec![("m".into(), ":memory:".into())]);
+        app.connect(0);
+        app.db.as_mut().unwrap().query("CREATE TABLE t (fk_a INT, fk_b INT)").unwrap();
+        app.reload_objects();
+        app.focus(Pane::Query);
+        app.set_query("select fk from t");
+        press(&mut app, "A");
+        app.editor.move_cursor(tui_textarea::CursorMove::Jump(0, 9));
+        press(&mut app, "_");
+        press(&mut app, "<BS>");
+        let first = app.completion.as_ref().map(|c| c.items[0].clone()).expect("menu");
+        // Only columns of tables in the query: u's columns don't show.
+        app.db.as_mut().unwrap().query("CREATE TABLE u (fk_zzz INT)").unwrap();
+        app.reload_objects();
+        app.all_columns = None;
+        press(&mut app, "_<BS>");
+        assert!(!app.completion.as_ref().unwrap().items.contains(&"fk_zzz".to_string()));
+        press(&mut app, "<Esc>");
+        assert_eq!(app.mode, Mode::Normal);
+        press(&mut app, "jk<CR>");
+        assert!(app.completion.is_none());
+        assert!(app.editor.lines()[0].starts_with(&format!("select {first}")), "{:?}", app.editor.lines());
+        // An alias completes its table's columns, with or without AS.
+        for q in ["select x. from t x", "select x. from t as x"] {
+            app.set_query(q);
+            app.editor.move_cursor(tui_textarea::CursorMove::Jump(0, 9));
+            press(&mut app, "i_<BS>");
+            let items = app.completion.as_ref().map(|c| c.items.clone()).unwrap_or_default();
+            assert!(items.ends_with(&["fk_a".to_string(), "fk_b".to_string()]), "{q}: {items:?}");
+            press(&mut app, "<Esc><Esc>");
+        }
+    }
+
+    /// Every DuckDB template, typed and filled by keys on in-memory DuckDB, runs and gives the rows DuckDB's own
+    /// sqllogictest for that syntax expects (data from the same test files).
+    #[test]
+    fn duckdb_templates_run_like_duckdbs_tests() {
+        let mut app = App::new(vec![("m".into(), ":memory:".into())]);
+        app.connect(0);
+        let dir = std::env::temp_dir().join(format!("sqlterm-tpl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().to_string();
+        let db = app.db.as_mut().unwrap();
+        for s in [
+            // test/sql/pivot/top_level_pivot_syntax.test
+            "CREATE TABLE sales(empid INT, amount INT, mon TEXT)",
+            "INSERT INTO sales VALUES (1,10000,'1-JAN'),(1,400,'1-JAN'),(2,4500,'1-JAN'),(2,35000,'1-JAN'),(1,5000,'2-FEB'),(1,3000,'2-FEB'),(2,200,'2-FEB'),(2,90500,'2-FEB'),(1,6000,'3-MAR'),(1,5000,'3-MAR'),(2,2500,'3-MAR'),(2,9500,'3-MAR'),(1,8000,'4-APR'),(1,10000,'4-APR'),(2,800,'4-APR'),(2,4500,'4-APR')",
+            // test/sql/pivot/test_unpivot.test
+            "CREATE TABLE wide(empid INT, dept TEXT, Jan INT, Feb INT, Mar INT, April INT)",
+            "INSERT INTO wide VALUES (1,'electronics',100,200,300,100),(2,'clothes',100,300,150,200),(3,'cars',200,400,100,50)",
+            // test/sql/join/asof/test_asof_join.test
+            "CREATE TABLE prices(\"when\" TIMESTAMP, symbol INT, price INT)",
+            "INSERT INTO prices VALUES ('2020-01-01 00:00:00', 1, 42)",
+            "CREATE TABLE trades(\"when\" TIMESTAMP, symbol INT)",
+            "INSERT INTO trades VALUES ('2020-01-01 00:00:03', 1)",
+            "CREATE TABLE lists(id INT, xs INT[])",
+            "INSERT INTO lists VALUES (1, [1, 2]), (2, [3])",
+            "CREATE TABLE nest(obj STRUCT(a INT, b STRUCT(c INT)))",
+            "INSERT INTO nest VALUES ({'a': 1, 'b': {'c': 2}})",
+            "CREATE TABLE fruit_tbl AS SELECT ['apple', 'banana', 'cherry', 'kiwi', 'mango'] fruits",
+        ] {
+            db.query(s).unwrap();
+        }
+        db.query(&format!("COPY (SELECT 1 AS a) TO '{d}/p1.csv'")).unwrap();
+        db.query(&format!("COPY (SELECT 2 AS a, 'x' AS b) TO '{d}/p2.csv'")).unwrap();
+        db.query(&format!("COPY (SELECT 1 AS a) TO '{d}/p1.parquet'")).unwrap();
+        db.query(&format!("COPY (SELECT 2 AS a, 'x' AS b) TO '{d}/p2.parquet'")).unwrap();
+        app.reload_objects();
+        app.focus(Pane::Query);
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cases: Vec<(&str, String, Vec<Vec<String>>)> = vec![
+            (
+                "piv",
+                "sales<Tab>mon<Tab><Tab>amount<Tab>".into(),
+                vec![n(&["1", "10400", "8000", "11000", "18000"]), n(&["2", "39500", "90700", "12000", "5300"])],
+            ),
+            (
+                "pivg",
+                "sales<Tab>mon<Tab><Tab>amount<Tab>empid<Tab>".into(),
+                vec![n(&["1", "10400", "8000", "11000", "18000"]), n(&["2", "39500", "90700", "12000", "5300"])],
+            ),
+            ("unpiv", "wide<Tab>jan, feb, mar, april<Tab>month<Tab>sales<Tab>".into(), {
+                let mut r = vec![];
+                for (e, dept, v) in [
+                    ("1", "electronics", ["100", "200", "300", "100"]),
+                    ("2", "clothes", ["100", "300", "150", "200"]),
+                    ("3", "cars", ["200", "400", "100", "50"]),
+                ] {
+                    for (m, x) in ["Jan", "Feb", "Mar", "April"].iter().zip(v) {
+                        r.push(n(&[e, dept, m, x]));
+                    }
+                }
+                r
+            }),
+            ("unn", "lists<Tab>xs<Tab>".into(), vec![n(&["1"]), n(&["2"]), n(&["3"])]),
+            ("unnr", "nest<Tab>obj<Tab>".into(), vec![n(&["1", "2"])]),
+            ("asof", "trades<Tab>prices<Tab>symbol<Tab>\"when\"<Tab>".into(), vec![n(&["2020-01-01 00:00:03", "1", "2020-01-01 00:00:00", "1", "42"])]),
+            ("cols", "trades<Tab>sym.*<Tab>".into(), vec![n(&["1"])]),
+            ("excl", "prices<Tab>\"when\", symbol<Tab>".into(), vec![n(&["42"])]),
+            ("repl", "prices<Tab>price * 2<Tab>price<Tab>".into(), vec![n(&["2020-01-01 00:00:00", "1", "84"])]),
+            ("lc", "fruit<Tab>(select fruits from fruit_tbl)<Tab>contains(fruit, 'a')<Tab>".into(), vec![n(&["[apple, banana, mango]"])]),
+            ("qual", "sales<Tab>empid<Tab>amount desc<Tab>".into(), vec![n(&["1", "10000", "1-JAN"]), n(&["2", "90500", "2-FEB"])]),
+            ("rcsv", format!("{d}/p*.csv<Tab>"), vec![n(&["1", "\0"]), n(&["2", "x"])]),
+            ("rpq", format!("{d}/p*.parquet<Tab>"), vec![n(&["1", "\0"]), n(&["2", "x"])]),
+        ];
+        for (abbr, keys, mut want) in cases {
+            app.set_query("");
+            press(&mut app, &format!("i{abbr}<Tab>"));
+            assert!(app.snippet.is_some(), "{abbr} did not expand");
+            // Put each stop's value in and move on (typed keys through the completion menu are covered by the pty check).
+            for part in keys.split_inclusive("<Tab>") {
+                let text = part.trim_end_matches("<Tab>");
+                if !text.is_empty() {
+                    app.editor.insert_str(text);
+                    app.completion = None;
+                }
+                if part.ends_with("<Tab>") {
+                    press(&mut app, "<Tab>");
+                }
+            }
+            assert!(app.snippet.is_none(), "{abbr}: Tab stops left over in {:?}", app.editor.lines());
+            let sql = app.editor.lines().join("\n");
+            let mut got = app.db.as_mut().unwrap().query(&sql).unwrap_or_else(|e| panic!("{abbr}: {sql}\n{e}")).rows;
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "{abbr}: {sql}");
+        }
+        // SUMMARIZE: one row per column of the table.
+        app.set_query("");
+        press(&mut app, "isumm<Tab>");
+        app.editor.insert_str("wide");
+        app.completion = None;
+        press(&mut app, "<Tab>");
+        let sql = app.editor.lines().join("\n");
+        assert_eq!(app.db.as_mut().unwrap().query(&sql).unwrap().rows.len(), 6, "{sql}");
+        // Offered on DuckDB only, and no abbreviation is taken twice.
+        let duck: Vec<&str> =
+            snippet::TEMPLATES.iter().filter(|t| t.offered(db::Dialect::Standard, true) && !t.offered(db::Dialect::Standard, false)).map(|t| t.abbr).collect();
+        assert_eq!(duck.len(), 14);
+        for d in [db::Dialect::Postgres, db::Dialect::Sqlite, db::Dialect::MySql, db::Dialect::SqlServer, db::Dialect::Standard] {
+            assert!(!snippet::TEMPLATES.iter().any(|t| duck.contains(&t.abbr) && t.offered(d, false)));
+        }
+        let mut abbrs: Vec<&str> = snippet::TEMPLATES.iter().map(|t| t.abbr).collect();
+        abbrs.sort();
+        abbrs.dedup();
+        assert_eq!(abbrs.len(), snippet::TEMPLATES.len(), "duplicate abbreviation");
+        _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

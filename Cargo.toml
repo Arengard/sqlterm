@@ -1,7 +1,13 @@
 [package]
 name = "sqlterm"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
+
+[features]
+# Compile DuckDB into the binary (releases). CI checks build with --no-default-features instead, linking
+# DuckDB's prebuilt library of the same version, so no runner spends ~20 min compiling DuckDB's C++.
+default = ["bundled"]
+bundled = ["duckdb/bundled"]
 
 [dependencies]
 anyhow = "1.0.104"
@@ -9,7 +15,7 @@ arboard = "3.7.0"
 base64 = "0.22.1"
 chrono = "0.4.45"
 dirs = "7.0.0"
-duckdb = { version = "1.20001.0", features = ["bundled"] }
+duckdb = { version = "1.20001.0" }
 futures-util = { version = "0.3.34", default-features = false }
 keyring = "4.2.0"
 mysql = { version = "28.0.4", features = ["native-tls"] }

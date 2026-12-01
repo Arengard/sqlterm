@@ -119,6 +119,55 @@ impl Db for MySql {
         true
     }
 
+    /// LOAD DATA LOCAL INFILE: one stream instead of INSERT round-trips. Skipped (None) when the server has
+    /// local_infile off. LOCAL loads turn bad values into warnings, so any warning fails the copy instead.
+    fn bulk_load(&mut self, table: &str, types: &[String], rows: &[Vec<String>]) -> Option<Result<()>> {
+        let on = self.conn.query_first::<String, _>("SELECT @@local_infile").ok().flatten().is_some_and(|v| v == "1");
+        if !on {
+            return None;
+        }
+        let bools: Vec<bool> = types.iter().map(|t| t.eq_ignore_ascii_case("boolean")).collect();
+        let mut data = Vec::with_capacity(rows.len() * 64);
+        for r in rows {
+            for (i, v) in r.iter().enumerate() {
+                if i > 0 {
+                    data.push(b'\t');
+                }
+                if v == super::NULL {
+                    data.extend_from_slice(b"\\N");
+                } else if bools[i] {
+                    data.push(if matches!(v.to_lowercase().as_str(), "true" | "t" | "1" | "yes") { b'1' } else { b'0' });
+                } else {
+                    for b in v.bytes() {
+                        match b {
+                            b'\\' => data.extend_from_slice(b"\\\\"),
+                            b'\t' => data.extend_from_slice(b"\\t"),
+                            b'\n' => data.extend_from_slice(b"\\n"),
+                            b'\r' => data.extend_from_slice(b"\\r"),
+                            b => data.push(b),
+                        }
+                    }
+                }
+            }
+            data.push(b'\n');
+        }
+        let mut data = Some(data);
+        self.conn.set_local_infile_handler(Some(mysql::LocalInfileHandler::new(move |_, w| {
+            use std::io::Write;
+            w.write_all(&data.take().unwrap_or_default())
+        })));
+        let sql = format!("LOAD DATA LOCAL INFILE 'sqlterm' INTO TABLE `{}` CHARACTER SET utf8mb4", table.replace('`', "``"));
+        let load = self.conn.query_drop(sql).map_err(anyhow::Error::from).and_then(|_| {
+            let warnings: Vec<(String, u32, String)> = self.conn.query("SHOW WARNINGS")?;
+            match warnings.first() {
+                Some((_, code, msg)) => anyhow::bail!("MySQL changed a value while loading ({code}: {msg}; {} warnings)", warnings.len()),
+                None => Ok(()),
+            }
+        });
+        self.conn.set_local_infile_handler(None);
+        Some(load)
+    }
+
     fn column_types(&self) -> &'static [&'static str] {
         &[
             "int",
@@ -143,10 +192,32 @@ impl Db for MySql {
         ]
     }
 
+    fn query_each(&mut self, sql: &str, chunk: usize, f: &mut dyn FnMut(Vec<Vec<String>>) -> Result<()>) -> Result<()> {
+        let mut result = self.conn.query_iter(sql)?;
+        let Some(set) = result.iter() else { return Ok(()) };
+        let binary: Vec<bool> = set.columns().as_ref().iter().map(|c| matches!(type_name(c), "blob" | "binary" | "varbinary" | "geometry")).collect();
+        let mut buf = Vec::with_capacity(chunk);
+        for row in set {
+            buf.push(row?.unwrap().into_iter().zip(&binary).map(|(v, &b)| fmt_value(v, b)).collect());
+            if buf.len() == chunk {
+                f(std::mem::take(&mut buf))?;
+            }
+        }
+        if !buf.is_empty() {
+            f(buf)?;
+        }
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str) -> Result<Table> {
         // Like psql -c, show the last result set; a statement without one reports its row count.
+        // A single statement past the row limit is stopped with KILL QUERY instead of read to the end (12 s for 10M rows);
+        // that only ends the statement, never the transaction. The kill finishes before the next statement can be sent.
+        let single = super::split_statements(sql).iter().filter(|(_, s)| !s.trim().is_empty()).count() == 1;
+        let mut cancel = if single { self.canceller() } else { None };
         let mut result = self.conn.query_iter(sql)?;
         let mut table = None;
+        let mut killed = false;
         while let Some(set) = result.iter() {
             let cols = set.columns();
             let cols = cols.as_ref();
@@ -164,12 +235,22 @@ impl Db for MySql {
             };
             // Every row is read so the next result set can be, but only the first ones are kept.
             for row in set {
-                let row = row?;
+                let row = match row {
+                    Ok(row) => row,
+                    Err(_) if killed => break,
+                    Err(e) => return Err(e.into()),
+                };
                 if t.rows.len() < super::rows_to_keep() {
                     t.rows.push(row.unwrap().into_iter().zip(&binary).map(|(v, &b)| fmt_value(v, b)).collect());
+                } else if let Some(kill) = cancel.take() {
+                    kill();
+                    killed = true;
                 }
             }
             table = Some(t);
+            if killed {
+                break;
+            }
         }
         Ok(table.unwrap_or_else(|| Table::status("OK".into())))
     }
