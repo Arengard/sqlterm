@@ -689,6 +689,11 @@ struct App {
     /// Databases found in Docker and the clouds for the connection picker, filled in from a background thread.
     found: Vec<crate::discover::Found>,
     found_rx: Option<mpsc::Receiver<Vec<crate::discover::Found>>>,
+    /// A connection being opened on a worker thread.
+    connecting: Option<(usize, mpsc::Receiver<Connected>)>,
+    job: Option<Job>,
+    /// Bumped whenever the active connection changes.
+    generation: u64,
     expanded: bool,
     objects: Vec<Node>,
     open_folders: BTreeSet<Kind>,
@@ -764,6 +769,8 @@ struct App {
     reselect: Option<(Kind, String, Option<String>)>,
 }
 
+/// SQLTERM_TRACE=file logs each key and how long it took to handle and draw, in µs.
+static TRACE: LazyLock<Option<std::fs::File>> = LazyLock::new(|| std::env::var("SQLTERM_TRACE").ok().and_then(|p| std::fs::File::create(p).ok()));
 const JJ_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// One line of a help page.
@@ -1487,6 +1494,10 @@ pub fn run(conns: Vec<(String, String)>, target: Option<(String, String)>) -> Re
             app.conns.len() - 1
         });
         app.connect(i);
+        // Started with a target: wait for it, so a bad URL fails here with its error, before the TUI opens.
+        while app.connecting.is_some() {
+            app.poll_connect(true);
+        }
         anyhow::ensure!(app.db.is_some(), app.status.clone().unwrap_err());
         app.pane = Pane::Query;
     }
@@ -1512,6 +1523,61 @@ pub fn run(conns: Vec<(String, String)>, target: Option<(String, String)>) -> Re
 
 fn err(e: anyhow::Error) -> Result<String, String> {
     Err(db::error_text(&e).replace('\n', " "))
+}
+
+/// Column names per relation for autocomplete, in one round-trip where the database has information_schema.
+fn load_columns(db: &mut dyn Db, objects: &[Node]) -> Vec<(String, Vec<String>)> {
+    let rels: BTreeSet<(&str, &str)> = objects.iter().filter(|n| n.kind.is_relation()).map(|n| (n.schema.as_str(), n.name.as_str())).collect();
+    // One round-trip for the whole schema; a remote 73-table database took 4 s one table at a time.
+    let bulk = db.query("SELECT table_schema, table_name, column_name FROM information_schema.columns ORDER BY table_schema, table_name, ordinal_position");
+    let mut out: Vec<(String, Vec<String>)> = vec![];
+    match bulk {
+        Ok(t) if t.headers.len() == 3 && !t.rows.is_empty() => {
+            for r in t.rows.iter().filter(|r| rels.contains(&(r[0].as_str(), r[1].as_str()))) {
+                match out.last_mut() {
+                    Some((name, cols)) if *name == r[1] => cols.push(r[2].clone()),
+                    _ => out.push((r[1].clone(), vec![r[2].clone()])),
+                }
+            }
+        }
+        // SQLite and others without information_schema: per table, local so fast.
+        _ => {
+            for (schema, name) in rels.iter().take(300) {
+                let cols = db.columns(schema, name).unwrap_or_default();
+                out.push((name.to_string(), cols.into_iter().map(|(c, _)| c).collect()));
+            }
+        }
+    }
+    out
+}
+
+/// What connecting reads before the explorer can show: objects, databases and completion columns.
+struct Schema {
+    objects: Vec<Node>,
+    databases: (Vec<String>, String),
+    columns: Vec<(String, Vec<String>)>,
+}
+
+fn load_schema(db: &mut dyn Db) -> anyhow::Result<Schema> {
+    let objects: Vec<Node> = db.objects()?.into_iter().map(|o| Node { kind: o.kind, schema: o.schema, name: o.name, columns: None, pk: vec![] }).collect();
+    let databases = db.databases().unwrap_or_default();
+    let columns = load_columns(db, &objects);
+    Ok(Schema { objects, databases, columns })
+}
+
+type Connected = anyhow::Result<(Box<dyn Db>, Vec<String>, Schema)>;
+
+/// Explorer reads that run on a worker thread with the connection, which comes back with the result.
+enum JobOut {
+    Schema(anyhow::Result<Schema>),
+    /// Table index, its schema and name (to check it's still there), and its columns and primary key.
+    Columns(usize, String, String, anyhow::Result<(Vec<(String, String)>, Vec<String>)>),
+}
+
+struct Job {
+    rx: mpsc::Receiver<(Box<dyn Db>, JobOut)>,
+    /// The connection generation it started on; a result for an older one is dropped.
+    generation: u64,
 }
 
 fn input(text: &str) -> TextArea<'static> {
@@ -1645,6 +1711,9 @@ impl App {
             import_plan: vec![],
             help_height: 0,
             reselect: None,
+            connecting: None,
+            job: None,
+            generation: 0,
         }
     }
 }
@@ -1653,6 +1722,8 @@ impl App {
     fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         while !self.quit {
             self.poll_query();
+            self.poll_connect(false);
+            self.poll_job(false);
             if let Some(rx) = &self.found_rx {
                 while let Ok(found) = rx.try_recv() {
                     self.found.extend(found);
@@ -1672,7 +1743,14 @@ impl App {
                 } else {
                     for e in batch {
                         match e {
-                            Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
+                            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                                let t0 = std::time::Instant::now();
+                                self.on_key(key);
+                                if let Some(log) = TRACE.as_ref() {
+                                    terminal.draw(|f| self.draw(f))?;
+                                    _ = std::io::Write::write_fmt(&mut &*log, format_args!("{:?}\t{}\n", key.code, t0.elapsed().as_micros()));
+                                }
+                            }
                             Event::Paste(text) => self.on_paste(text),
                             _ => {}
                         }
@@ -1733,16 +1811,102 @@ impl App {
 
     // ---- connections ----
 
+    /// Opens the connection and reads its schema on a worker thread, so slow networks never freeze the screen.
     fn connect(&mut self, i: usize) {
         self.reveal_conn(i);
-        match db::open_with_notes(&crate::secrets::load(&self.conns[i].name, &self.conns[i].url)) {
-            Ok((db, notes)) => self.adopt(i, db, &notes),
-            Err(e) => self.status = err(e),
+        let url = crate::secrets::load(&self.conns[i].name, &self.conns[i].url);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let done: Connected = db::open_with_notes(&url).and_then(|(mut db, notes)| {
+                let s = load_schema(&mut *db)?;
+                Ok((db, notes, s))
+            });
+            _ = tx.send(done);
+        });
+        self.status = Ok(format!("connecting to {}… (esc cancels)", self.conns[i].name));
+        self.connecting = Some((i, rx));
+        if cfg!(test) {
+            // Tests use the connection right away.
+            while self.connecting.is_some() {
+                self.poll_connect(true);
+            }
+        }
+    }
+
+    /// Runs `f` with the connection on a worker thread. False (with the reason in the status bar) when it's busy.
+    fn spawn_job(&mut self, label: &str, f: impl FnOnce(&mut dyn Db) -> JobOut + Send + 'static) -> bool {
+        if self.idle_db().is_none() {
+            return false;
+        }
+        let mut db = self.db.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let out = f(&mut *db);
+            _ = tx.send((db, out));
+        });
+        self.job = Some(Job { rx, generation: self.generation });
+        self.status = Ok(format!("{label}…"));
+        if cfg!(test) {
+            self.poll_job(true);
+        }
+        true
+    }
+
+    fn poll_job(&mut self, wait: bool) {
+        let Some(job) = &self.job else { return };
+        let done = if wait { job.rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected) } else { job.rx.try_recv() };
+        let (db, out) = match done {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.job = None;
+                return;
+            }
+            Ok(d) => d,
+        };
+        let job = self.job.take().unwrap();
+        if job.generation != self.generation || self.db.is_some() {
+            return; // Disconnected or switched meanwhile: drop the old connection.
+        }
+        self.db = Some(db);
+        self.status = Ok(String::new());
+        match out {
+            JobOut::Schema(Ok(s)) => {
+                self.set_schema(s);
+                self.status = Ok("refreshed".into());
+            }
+            JobOut::Columns(t, schema, name, Ok((cols, pk))) => {
+                if let Some(o) = self.objects.get_mut(t).filter(|o| o.schema == schema && o.name == name) {
+                    (o.columns, o.pk) = (Some(cols), pk);
+                }
+            }
+            JobOut::Schema(Err(e)) | JobOut::Columns(.., Err(e)) => self.status = err(e),
+        }
+    }
+
+    fn poll_connect(&mut self, wait: bool) {
+        let Some((i, rx)) = &self.connecting else { return };
+        let i = *i;
+        let done = if wait { rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected) } else { rx.try_recv() };
+        match done {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.connecting = None,
+            Ok(Err(e)) => (self.connecting, self.status) = (None, err(e)),
+            Ok(Ok((db, notes, schema))) => {
+                self.connecting = None;
+                self.disconnect();
+                self.adopt_with(i, db, &notes, Some(schema));
+            }
         }
     }
 
     /// Makes `db` the active connection. `notes` are startup problems (e.g. a failing ~/.duckdbrc line) shown instead of "connected".
     fn adopt(&mut self, i: usize, db: Box<dyn Db>, notes: &[String]) {
+        self.adopt_with(i, db, notes, None);
+    }
+
+    /// adopt, with the schema already read on the connect thread.
+    fn adopt_with(&mut self, i: usize, db: Box<dyn Db>, notes: &[String], schema: Option<Schema>) {
+        self.generation += 1;
         self.quote = db.quote();
         self.sql_dialect = db.sql_dialect();
         self.dialect = db.dialect();
@@ -1750,7 +1914,14 @@ impl App {
         self.active = Some(i);
         self.expanded = true;
         self.open_folders = BTreeSet::from([Kind::Table, Kind::View]);
-        if self.reload_objects() {
+        let ok = match schema {
+            Some(s) => {
+                self.set_schema(s);
+                true
+            }
+            None => self.reload_objects(),
+        };
+        if ok {
             self.select_item(Item::Conn(i));
             self.status = match notes {
                 [] => Ok(format!("connected to {}", self.conns[i].name)),
@@ -1766,12 +1937,9 @@ impl App {
     /// Re-reads the explorer objects. Returns false (with the error in the status bar) on failure.
     fn reload_objects(&mut self) -> bool {
         let Some(db) = self.db.as_mut() else { return false };
-        match db.objects() {
-            Ok(objs) => {
-                self.objects = objs.into_iter().map(|o| Node { kind: o.kind, schema: o.schema, name: o.name, columns: None, pk: vec![] }).collect();
-                self.all_columns = None;
-                self.databases = db.databases().unwrap_or_default();
-                self.tree_sel = self.tree_sel.min(self.tree_items().len().saturating_sub(1));
+        match load_schema(&mut **db) {
+            Ok(s) => {
+                self.set_schema(s);
                 true
             }
             Err(e) => {
@@ -1781,11 +1949,23 @@ impl App {
         }
     }
 
+    fn set_schema(&mut self, s: Schema) {
+        (self.objects, self.databases, self.all_columns) = (s.objects, s.databases, Some(s.columns));
+        self.tree_sel = self.tree_sel.min(self.tree_items().len().saturating_sub(1));
+    }
+
     fn disconnect(&mut self) {
         if let Some(i) = self.active.take() {
             self.status = Ok(format!("disconnected from {}", self.conns[i].name));
         }
-        self.db = None;
+        self.generation += 1;
+        self.job = None;
+        // Closing a network connection can wait on the server; local files close at once, so reopening one never hits its lock.
+        if let Some(db) = self.db.take()
+            && !matches!(db.sql_dialect(), Some("duckdb" | "sqlite"))
+        {
+            std::thread::spawn(move || drop(db));
+        }
         self.objects.clear();
         self.all_columns = None;
         self.databases = Default::default();
@@ -1793,15 +1973,20 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        if self.idle_db().is_some() && self.reload_objects() {
-            self.status = Ok("refreshed".into());
-        }
+        self.spawn_job("refreshing", |db| JobOut::Schema(load_schema(db)));
     }
 
     /// The connection, unless it is busy running a query.
     fn idle_db(&mut self) -> Option<&mut Box<dyn Db>> {
         if self.db.is_none() {
-            self.status = Err(if self.running.is_some() { "busy: a query is running (esc to cancel)" } else { "not connected" }.into());
+            self.status = Err(if self.running.is_some() {
+                "busy: a query is running (esc to cancel)"
+            } else if self.job.is_some() {
+                "busy: still loading"
+            } else {
+                "not connected"
+            }
+            .into());
         }
         self.db.as_mut()
     }
@@ -2191,6 +2376,13 @@ impl App {
     // ---- keys ----
 
     fn on_key(&mut self, mut key: KeyEvent) {
+        if key.code == KeyCode::Esc
+            && let Some((i, _)) = self.connecting.take()
+        {
+            // The worker finishes on its own; its connection is dropped unused.
+            self.status = Ok(format!("cancelled connecting to {}", self.conns[i].name));
+            return;
+        }
         // Windows consoles can report ctrl+letter as the raw control char (ctrl+l = '\x0c') or uppercase; fold back to 'l'.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && let KeyCode::Char(c) = key.code
@@ -2858,14 +3050,10 @@ impl App {
             Item::Obj(t) if expand && self.objects[t].kind.is_relation() => {
                 if self.objects[t].columns.take().is_none() {
                     let (schema, name) = (self.objects[t].schema.clone(), self.objects[t].name.clone());
-                    let Some(db) = self.idle_db() else { return true };
-                    match db.columns(&schema, &name) {
-                        Ok(cols) => {
-                            self.objects[t].pk = db.primary_key(&schema, &name).unwrap_or_default();
-                            self.objects[t].columns = Some(cols);
-                        }
-                        Err(e) => self.status = err(e),
-                    }
+                    self.spawn_job("loading columns", move |db| {
+                        let cols = db.columns(&schema, &name).map(|c| (c, db.primary_key(&schema, &name).unwrap_or_default()));
+                        JobOut::Columns(t, schema, name, cols)
+                    });
                 }
             }
             Item::Obj(t) if close => {
@@ -3430,13 +3618,7 @@ impl App {
         if self.all_columns.is_none()
             && let Some(db) = self.db.as_mut()
         {
-            // shortcut: loads every relation's columns synchronously on first completion (capped at 300); load in the background for huge schemas.
-            let mut out = vec![];
-            for n in self.objects.iter().filter(|n| n.kind.is_relation()).take(300) {
-                let cols = db.columns(&n.schema, &n.name).unwrap_or_default();
-                out.push((n.name.clone(), cols.into_iter().map(|(name, _)| name).collect()));
-            }
-            self.all_columns = Some(out);
+            self.all_columns = Some(load_columns(&mut **db, &self.objects));
         }
         self.all_columns.as_deref().unwrap_or_default()
     }

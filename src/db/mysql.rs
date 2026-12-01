@@ -145,8 +145,13 @@ impl Db for MySql {
 
     fn query(&mut self, sql: &str) -> Result<Table> {
         // Like psql -c, show the last result set; a statement without one reports its row count.
+        // A single statement past the row limit is stopped with KILL QUERY instead of read to the end (12 s for 10M rows);
+        // that only ends the statement, never the transaction. The kill finishes before the next statement can be sent.
+        let single = super::split_statements(sql).iter().filter(|(_, s)| !s.trim().is_empty()).count() == 1;
+        let mut cancel = if single { self.canceller() } else { None };
         let mut result = self.conn.query_iter(sql)?;
         let mut table = None;
+        let mut killed = false;
         while let Some(set) = result.iter() {
             let cols = set.columns();
             let cols = cols.as_ref();
@@ -164,12 +169,22 @@ impl Db for MySql {
             };
             // Every row is read so the next result set can be, but only the first ones are kept.
             for row in set {
-                let row = row?;
+                let row = match row {
+                    Ok(row) => row,
+                    Err(_) if killed => break,
+                    Err(e) => return Err(e.into()),
+                };
                 if t.rows.len() < super::rows_to_keep() {
                     t.rows.push(row.unwrap().into_iter().zip(&binary).map(|(v, &b)| fmt_value(v, b)).collect());
+                } else if let Some(kill) = cancel.take() {
+                    kill();
+                    killed = true;
                 }
             }
             table = Some(t);
+            if killed {
+                break;
+            }
         }
         Ok(table.unwrap_or_else(|| Table::status("OK".into())))
     }

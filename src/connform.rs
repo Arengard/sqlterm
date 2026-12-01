@@ -462,6 +462,88 @@ mod tests {
         keyring::Entry::new("sqlterm", "sqlterm-selftest").unwrap().delete_credential().unwrap();
     }
 
+    /// Time to a result for a 10M-row table; needs the bench container. `cargo test --release bench_big -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_big_result() {
+        crate::db::set_row_limit(10_000);
+        let all = ["postgres://postgres:pw@127.0.0.1:35432/app", "mysql://root:pw@127.0.0.1:33306/app",
+            "sqlserver://127.0.0.1:31433;user=sa;password=Str0ng!pw;databaseName=master;trustServerCertificate=true", "clickhouse://me:pw@127.0.0.1:38123/default"];
+        let only = std::env::var("BENCH_URL").ok();
+        for url in all.into_iter().filter(|u| only.as_deref().is_none_or(|o| u.starts_with(o))) {
+            let (mut db, _) = crate::db::open_with_notes(url).unwrap();
+            let t0 = std::time::Instant::now();
+            let t = db.query("select * from big").unwrap();
+            eprintln!("{url}: {} rows kept in {:?}", t.rows.len(), t0.elapsed());
+        }
+        if std::env::var("PG_ONLY").is_ok() {
+            return;
+        }
+        let (mut db, _) = crate::db::open_with_notes(":memory:").unwrap();
+        db.query("create table big as select g as id, g%1000 as fk, md5(g::text) as name from range(10000000) t(g)").unwrap();
+        let t0 = std::time::Instant::now();
+        let t = db.query("select * from big").unwrap();
+        eprintln!("duckdb: {} rows kept in {:?}", t.rows.len(), t0.elapsed());
+    }
+
+    /// COPY streaming must show exactly what simple_query showed, keep the connection usable, and not abort transactions.
+    #[test]
+    #[ignore]
+    fn live_pg_copy_matches_simple_query() {
+        let (mut db, _) = crate::db::open_with_notes("postgres://postgres:pw@127.0.0.1:35432/app").unwrap();
+        let sql = r#"select null::text a, '' b, E'tab\there\nnew\\back' c, '{1,NULL,3}'::int[] d, '{"k": [1, null]}'::jsonb e,
+            '\xdeadbeef'::bytea f, 1.50::numeric g, 'žluťoučký 🦆' h, true i, '2026-01-02 03:04:05+00'::timestamptz j, interval '1 day' k, 'N' l"#;
+        let fast = db.query(sql).unwrap();
+        // A leading comment-free multi-statement script takes the old simple_query path: same values expected.
+        let slow = db.query(&format!("select 1; {sql}")).unwrap();
+        assert_eq!(fast.headers, slow.headers);
+        assert_eq!(fast.rows, slow.rows);
+        assert_eq!(fast.types, slow.types);
+        // Cut short and cancelled: the connection still works and nothing else changes.
+        crate::db::set_row_limit(5);
+        assert_eq!(db.query("select * from big").unwrap().rows.len(), 6);
+        assert_eq!(db.query("select count(*) from t1").unwrap().rows, vec![vec!["0".to_string()]]);
+        // Inside a transaction: no cancel, so the transaction survives and commits.
+        db.query("begin").unwrap();
+        db.query("insert into t1 (id) values (1)").unwrap();
+        assert_eq!(db.query("select * from big").unwrap().rows.len(), 6);
+        db.query("commit").unwrap();
+        crate::db::set_row_limit(usize::MAX);
+        assert_eq!(db.query("select count(*) from t1").unwrap().rows, vec![vec!["1".to_string()]]);
+        db.query("delete from t1").unwrap();
+        // Statements COPY can't take still work.
+        assert!(db.query("select 1 as x into temp tmp_x").is_ok());
+        assert_eq!(db.query("select x from tmp_x for update").unwrap().rows, vec![vec!["1".to_string()]]);
+        assert!(db.query("select nope").is_err());
+        assert_eq!(db.query("select 2").unwrap().rows, vec![vec!["2".to_string()]]);
+    }
+
+    /// Prints each backend's answer to awkward queries, to diff between builds.
+    #[test]
+    #[ignore]
+    fn live_snapshot() {
+        let cases: &[(&str, &[&str])] = &[
+            ("postgres://postgres:pw@127.0.0.1:35432/app", &["select null::text a, '' b, E'x\\ty' c, '{1,NULL}'::int[] d, 1.50::numeric e", "select count(*) from (select * from big) s", "select 1; select 2 x", "select id from big order by id limit 3"]),
+            ("mysql://root:pw@127.0.0.1:33306/app", &["select null a, '' b, 'x\ty' c, 1.50 e, cast('{\"k\":1}' as json) j, x'DEAD' bin", "select count(*) from (select * from big) s", "select 1; select 2 x", "select id from big order by id limit 3", "select nope"]),
+            ("sqlserver://127.0.0.1:31433;user=sa;password=Str0ng!pw;databaseName=master;trustServerCertificate=true", &["select null a, '' b, N'žluť' c, cast(1.50 as decimal(5,2)) e, cast(0xDEAD as varbinary(2)) f", "select count(*) from (select * from big) s", "select top 3 id from big order by id", "select 1/0 from big",
+                // ROWCOUNT must not leak past a failed limited query: 50 rows inserted, not 6.
+                "declare @t table(a int); insert @t select top 50 id from big; select count(*) from @t", "select 1; select 2 x"]),
+            ("clickhouse://me:pw@127.0.0.1:38123/default", &["select NULL a, '' b, 'x\ty' c, [1,2] d, toDecimal64(1.5, 2) e, 18446744073709551615 big", "select count() from (select * from big)", "select id from big order by id limit 3", "select 1 format TSV", "select nope", "create table if not exists tmp_s (a Int32) engine=Memory", "insert into tmp_s values (1)", "drop table tmp_s"]),
+        ];
+        crate::db::set_row_limit(5);
+        for (url, qs) in cases {
+            let (mut db, _) = crate::db::open_with_notes(url).unwrap();
+            for q in *qs {
+                match db.query(q) {
+                    Ok(t) => println!("SNAP {url} | {q} => {:?} {:?} {:?}", t.headers, t.types, t.rows),
+                    Err(e) => println!("SNAP {url} | {q} => ERR {}", e.to_string().lines().next().unwrap_or_default().chars().take(60).collect::<String>()),
+                }
+            }
+            println!("SNAP {url} | big => {} rows", db.query("select * from big").map(|t| t.rows.len()).unwrap_or(0));
+            println!("SNAP {url} | after => {:?}", db.query("select 7").map(|t| t.rows));
+        }
+    }
+
     #[test]
     fn errors_point_at_a_field() {
         let mut f = ConnForm::new("x", "postgres://me@h:5432/db", None);

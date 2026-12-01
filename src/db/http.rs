@@ -182,9 +182,42 @@ impl Db for ClickHouse {
     }
 
     fn query(&mut self, sql: &str) -> Result<Table> {
+        use std::io::BufRead;
         let id = unique_id();
         *self.query_id.lock().unwrap_or_else(|e| e.into_inner()) = id.clone();
-        let text = self.post(sql, &id)?;
+        // Rows arrive one JSON line each, so reading stops at the row limit instead of holding the whole result
+        // (all 10M rows, 6.5 GB, before). max_result_rows would do it server-side but also truncates subqueries.
+        const EACH_ROW: &str = "JSONCompactEachRowWithNamesAndTypes";
+        let mut url = format!("{}/?default_format={EACH_ROW}&query_id={}", self.base, enc(&id));
+        if let Some(d) = &self.database {
+            url += &format!("&database={}", enc(d));
+        }
+        let res = self.agent.post(&url).header("X-ClickHouse-User", &self.user).header("X-ClickHouse-Key", &self.pass).send(sql)?;
+        let streams = res.status().is_success() && res.headers().get("X-ClickHouse-Format").is_some_and(|f| f.as_bytes() == EACH_ROW.as_bytes());
+        if streams {
+            let mut lines = std::io::BufReader::new(res.into_body().into_reader()).lines();
+            let mut next = || -> Result<Option<Value>> {
+                let Some(line) = lines.next().transpose()? else { return Ok(None) };
+                // An error after rows started arrives as plain text in the body.
+                serde_json::from_str(&line).map(Some).map_err(|_| anyhow!("{}", line.trim()))
+            };
+            let (Some(names), Some(types)) = (next()?, next()?) else { return Ok(Table::status("OK".into())) };
+            let strs = |v: &Value| v.as_array().into_iter().flatten().map(|s| s.as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+            let cols: Vec<(String, String)> = strs(&names).into_iter().zip(strs(&types).iter().map(|t| clickhouse_type(t))).collect();
+            let mut rows = vec![];
+            while rows.len() < super::rows_to_keep() {
+                match next()? {
+                    Some(r) => rows.push(r),
+                    None => return Ok(json_table(cols, &rows)),
+                }
+            }
+            // Enough rows: stop the server instead of reading the rest.
+            if let Some(cancel) = self.canceller() {
+                cancel();
+            }
+            return Ok(json_table(cols, &rows));
+        }
+        let text = body(Ok(res))?;
         if text.trim().is_empty() {
             return Ok(Table::status("OK".into()));
         }
