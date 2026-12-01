@@ -1432,29 +1432,29 @@ impl Db for Pg {
             let mut w = self.client.copy_in(&format!("COPY {} FROM STDIN", ident(table)))?;
             let mut line = String::new();
             while let Some(rows) = next() {
-            for r in &rows {
-                line.clear();
-                for (i, v) in r.iter().enumerate() {
-                    if i > 0 {
-                        line.push('\t');
-                    }
-                    if v == NULL {
-                        line.push_str("\\N");
-                    } else {
-                        for c in v.chars() {
-                            match c {
-                                '\\' => line.push_str("\\\\"),
-                                '\t' => line.push_str("\\t"),
-                                '\n' => line.push_str("\\n"),
-                                '\r' => line.push_str("\\r"),
-                                c => line.push(c),
+                for r in &rows {
+                    line.clear();
+                    for (i, v) in r.iter().enumerate() {
+                        if i > 0 {
+                            line.push('\t');
+                        }
+                        if v == NULL {
+                            line.push_str("\\N");
+                        } else {
+                            for c in v.chars() {
+                                match c {
+                                    '\\' => line.push_str("\\\\"),
+                                    '\t' => line.push_str("\\t"),
+                                    '\n' => line.push_str("\\n"),
+                                    '\r' => line.push_str("\\r"),
+                                    c => line.push(c),
+                                }
                             }
                         }
                     }
+                    line.push('\n');
+                    w.write_all(line.as_bytes())?;
                 }
-                line.push('\n');
-                w.write_all(line.as_bytes())?;
-            }
             }
             w.finish()?;
             Ok(())

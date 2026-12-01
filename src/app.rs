@@ -1592,11 +1592,14 @@ fn clip(v: &str, cols: usize) -> std::borrow::Cow<'_, str> {
     v.into()
 }
 
+/// A table's (column, type) pairs and its primary key columns.
+type ColumnsAndKey = (Vec<(String, String)>, Vec<String>);
+
 /// Explorer reads that run on a worker thread with the connection, which comes back with the result.
 enum JobOut {
     Schema(anyhow::Result<Schema>),
     /// Table index, its schema and name (to check it's still there), and its columns and primary key.
-    Columns(usize, String, String, anyhow::Result<(Vec<(String, String)>, Vec<String>)>),
+    Columns(usize, String, String, anyhow::Result<ColumnsAndKey>),
 }
 
 struct Job {
@@ -7407,7 +7410,6 @@ mod tests {
         }
     }
 
-
     /// Every DuckDB template, typed and filled by keys on in-memory DuckDB, runs and gives the rows DuckDB's own
     /// sqllogictest for that syntax expects (data from the same test files).
     #[test]
@@ -7446,11 +7448,23 @@ mod tests {
         app.focus(Pane::Query);
         let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let cases: Vec<(&str, String, Vec<Vec<String>>)> = vec![
-            ("piv", "sales<Tab>mon<Tab><Tab>amount<Tab>".into(), vec![n(&["1", "10400", "8000", "11000", "18000"]), n(&["2", "39500", "90700", "12000", "5300"])]),
-            ("pivg", "sales<Tab>mon<Tab><Tab>amount<Tab>empid<Tab>".into(), vec![n(&["1", "10400", "8000", "11000", "18000"]), n(&["2", "39500", "90700", "12000", "5300"])]),
+            (
+                "piv",
+                "sales<Tab>mon<Tab><Tab>amount<Tab>".into(),
+                vec![n(&["1", "10400", "8000", "11000", "18000"]), n(&["2", "39500", "90700", "12000", "5300"])],
+            ),
+            (
+                "pivg",
+                "sales<Tab>mon<Tab><Tab>amount<Tab>empid<Tab>".into(),
+                vec![n(&["1", "10400", "8000", "11000", "18000"]), n(&["2", "39500", "90700", "12000", "5300"])],
+            ),
             ("unpiv", "wide<Tab>jan, feb, mar, april<Tab>month<Tab>sales<Tab>".into(), {
                 let mut r = vec![];
-                for (e, dept, v) in [("1", "electronics", ["100", "200", "300", "100"]), ("2", "clothes", ["100", "300", "150", "200"]), ("3", "cars", ["200", "400", "100", "50"])] {
+                for (e, dept, v) in [
+                    ("1", "electronics", ["100", "200", "300", "100"]),
+                    ("2", "clothes", ["100", "300", "150", "200"]),
+                    ("3", "cars", ["200", "400", "100", "50"]),
+                ] {
                     for (m, x) in ["Jan", "Feb", "Mar", "April"].iter().zip(v) {
                         r.push(n(&[e, dept, m, x]));
                     }
@@ -7499,7 +7513,8 @@ mod tests {
         let sql = app.editor.lines().join("\n");
         assert_eq!(app.db.as_mut().unwrap().query(&sql).unwrap().rows.len(), 6, "{sql}");
         // Offered on DuckDB only, and no abbreviation is taken twice.
-        let duck: Vec<&str> = snippet::TEMPLATES.iter().filter(|t| t.offered(db::Dialect::Standard, true) && !t.offered(db::Dialect::Standard, false)).map(|t| t.abbr).collect();
+        let duck: Vec<&str> =
+            snippet::TEMPLATES.iter().filter(|t| t.offered(db::Dialect::Standard, true) && !t.offered(db::Dialect::Standard, false)).map(|t| t.abbr).collect();
         assert_eq!(duck.len(), 14);
         for d in [db::Dialect::Postgres, db::Dialect::Sqlite, db::Dialect::MySql, db::Dialect::SqlServer, db::Dialect::Standard] {
             assert!(!snippet::TEMPLATES.iter().any(|t| duck.contains(&t.abbr) && t.offered(d, false)));

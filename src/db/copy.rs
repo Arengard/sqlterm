@@ -389,7 +389,13 @@ mod tests {
             };
             let big = if db.dialect() == Dialect::MySql { "signed" } else { "bigint" };
             let sql = format!("SELECT count(*), sum(CAST(id AS {big})), count(name), sum({len}), count(price), sum(price), sum({b}), {epoch} FROM ck");
-            db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e:#}")).rows.remove(0).into_iter().map(|v| if v.contains('.') { v.trim_end_matches('0').trim_end_matches('.').to_string() } else { v }).collect()
+            db.query(&sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+                .rows
+                .remove(0)
+                .into_iter()
+                .map(|v| if v.contains('.') { v.trim_end_matches('0').trim_end_matches('.').to_string() } else { v })
+                .collect()
         };
         let want = sums(&mut *src);
         let mut failed = vec![];
