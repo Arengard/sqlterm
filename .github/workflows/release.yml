@@ -3,6 +3,11 @@ name: release
 on:
   push:
     tags: ["v*"]
+    # Builds on main too when dependencies change, so the cache below is warm before the next tag:
+    # tags can read main's caches, and then only sqlterm itself compiles at release time.
+    branches: [main]
+    paths: [Cargo.lock, .github/workflows/release.yml]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -18,17 +23,15 @@ jobs:
           - { os: macos-latest, target: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
-    env:
-      # DuckDB's C++ is compiled through sccache, cached in GitHub's cache: only the first release after a
-      # DuckDB upgrade compiles it in full.
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      # Caches compiled dependencies, DuckDB's C++ included (it takes up to 2 h on a cold Windows runner).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - run: cargo build --release --locked --target ${{ matrix.target }}
@@ -47,6 +50,7 @@ jobs:
           path: sqlterm-${{ matrix.target }}.*
 
   release:
+    if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
     steps:
