@@ -25,13 +25,23 @@ pub struct Template {
     /// Offered only on this kind of database, or everywhere but it.
     only: Option<Dialect>,
     not: Option<Dialect>,
+    /// DuckDB-only syntax (PIVOT, ASOF, list comprehensions...): offered only on DuckDB and MotherDuck connections.
+    duck: bool,
 }
 
 const T: Fill = Fill::Table;
 
 /// DataGrip's bundled SQL templates. Its `first` (DB2, Derby) and `toprow` (Oracle) are left out: sqlterm has no such databases.
 pub const TEMPLATES: &[Template] = &[
-    Template { abbr: "sel", desc: "select all rows from a table", body: "select * from $table$$END$;", vars: &[("table", T)], only: None, not: None },
+    Template {
+        abbr: "sel",
+        desc: "select all rows from a table",
+        body: "select * from $table$$END$;",
+        vars: &[("table", T)],
+        only: None,
+        not: None,
+        duck: false,
+    },
     Template {
         abbr: "selw",
         desc: "select specific rows from a table",
@@ -39,6 +49,7 @@ pub const TEMPLATES: &[Template] = &[
         vars: &[("table", T), ("alias", Fill::Text("alias"))],
         only: None,
         not: None,
+        duck: false,
     },
     Template {
         abbr: "selc",
@@ -47,6 +58,7 @@ pub const TEMPLATES: &[Template] = &[
         vars: &[("table", T), ("alias", Fill::Text("alias"))],
         only: None,
         not: None,
+        duck: false,
     },
     Template {
         abbr: "lim",
@@ -55,6 +67,7 @@ pub const TEMPLATES: &[Template] = &[
         vars: &[("table", T), ("size", Fill::Text("100"))],
         only: None,
         not: Some(Dialect::SqlServer),
+        duck: false,
     },
     Template {
         abbr: "top",
@@ -63,6 +76,7 @@ pub const TEMPLATES: &[Template] = &[
         vars: &[("size", Fill::Text("100")), ("table", T)],
         only: Some(Dialect::SqlServer),
         not: None,
+        duck: false,
     },
     Template {
         abbr: "ins",
@@ -71,6 +85,7 @@ pub const TEMPLATES: &[Template] = &[
         vars: &[("table", T), ("columns", Fill::Columns), ("info", Fill::Text(""))],
         only: None,
         not: None,
+        duck: false,
     },
     Template {
         abbr: "upd",
@@ -79,8 +94,17 @@ pub const TEMPLATES: &[Template] = &[
         vars: &[("table_name", T), ("col", Fill::Complete), ("value", Fill::Text(""))],
         only: None,
         not: None,
+        duck: false,
     },
-    Template { abbr: "del", desc: "delete rows from a table", body: "delete from $table$ where $END$;", vars: &[("table", T)], only: None, not: None },
+    Template {
+        abbr: "del",
+        desc: "delete rows from a table",
+        body: "delete from $table$ where $END$;",
+        vars: &[("table", T)],
+        only: None,
+        not: None,
+        duck: false,
+    },
     Template {
         abbr: "tab",
         desc: "new table definition",
@@ -88,6 +112,7 @@ pub const TEMPLATES: &[Template] = &[
         vars: &[("table", Fill::Text("new_table")), ("col", Fill::Text("col")), ("type", Fill::Text("int")), ("null", Fill::Text("not null"))],
         only: None,
         not: None,
+        duck: false,
     },
     Template {
         abbr: "view",
@@ -96,6 +121,7 @@ pub const TEMPLATES: &[Template] = &[
         vars: &[("view", Fill::Text("new_view")), ("table", T)],
         only: None,
         not: None,
+        duck: false,
     },
     Template {
         abbr: "col",
@@ -104,6 +130,7 @@ pub const TEMPLATES: &[Template] = &[
         vars: &[("col", Fill::Text("col")), ("type", Fill::Text("int")), ("null", Fill::Text("not null"))],
         only: None,
         not: None,
+        duck: false,
     },
     Template {
         abbr: "joinab",
@@ -112,12 +139,153 @@ pub const TEMPLATES: &[Template] = &[
         vars: &[("src1", T), ("src2", T), ("condition", Fill::Complete)],
         only: None,
         not: None,
+        duck: false,
+    },
+    // From duckdb/duckdb test/sql/pivot/top_level_pivot_syntax.test.
+    Template {
+        abbr: "piv",
+        desc: "DuckDB PIVOT: one column per value",
+        body: "pivot $table$ on $column$ using $agg$($value$)$END$;",
+        vars: &[("table", T), ("column", Fill::Complete), ("agg", Fill::Text("sum")), ("value", Fill::Complete)],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/pivot/top_level_pivot_syntax.test.
+    Template {
+        abbr: "pivg",
+        desc: "DuckDB PIVOT with explicit GROUP BY",
+        body: "pivot $table$ on $column$ using $agg$($value$) group by $rows$$END$;",
+        vars: &[("table", T), ("column", Fill::Complete), ("agg", Fill::Text("sum")), ("value", Fill::Complete), ("rows", Fill::Complete)],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/pivot/test_unpivot_stmt.test.
+    Template {
+        abbr: "unpiv",
+        desc: "DuckDB UNPIVOT: columns into name/value rows",
+        body: "unpivot $table$ on $columns$ into name $name$ value $value$$END$;",
+        vars: &[("table", T), ("columns", Fill::Complete), ("name", Fill::Text("name")), ("value", Fill::Text("value"))],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/types/struct/unnest_struct.test.
+    Template {
+        abbr: "unn",
+        desc: "unnest a list column into rows",
+        body: "from $table$ select unnest($column$)$END$;",
+        vars: &[("table", T), ("column", Fill::Complete)],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/types/struct/struct_unnest_recursion.test.
+    Template {
+        abbr: "unnr",
+        desc: "unnest lists and structs all the way down",
+        body: "from $table$ select unnest($column$, recursive := true)$END$;",
+        vars: &[("table", T), ("column", Fill::Complete)],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/join/asof/test_asof_join.test.
+    Template {
+        abbr: "asof",
+        desc: "ASOF join: latest right row at or before each left row",
+        body: "from $left$ l asof join $right$ r on l.$key$ = r.$key$ and l.$time$ >= r.$time$\nselect l.*, r.*$END$;",
+        vars: &[("left", T), ("right", T), ("key", Fill::Complete), ("time", Fill::Complete)],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/projection/test_columns_replace_using.test.
+    Template {
+        abbr: "cols",
+        desc: "COLUMNS(regex): every column whose name matches",
+        body: "from $table$ select columns('$pattern$')$END$;",
+        vars: &[("table", T), ("pattern", Fill::Text(".*"))],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/projection/select_star_exclude.test.
+    Template {
+        abbr: "excl",
+        desc: "select * except some columns",
+        body: "from $table$ select * exclude ($columns$)$END$;",
+        vars: &[("table", T), ("columns", Fill::Complete)],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/projection/select_star_replace.test.
+    Template {
+        abbr: "repl",
+        desc: "select * with one column replaced by an expression",
+        body: "from $table$ select * replace ($expr$ as $column$)$END$;",
+        vars: &[("table", T), ("expr", Fill::Text("")), ("column", Fill::Complete)],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/function/list/lambdas/list_comprehension.test.
+    Template {
+        abbr: "lc",
+        desc: "list comprehension: map and filter a list",
+        body: "select [$x$ for $x$ in $list$ if $cond$]$END$",
+        vars: &[("x", Fill::Text("x")), ("list", Fill::Complete), ("cond", Fill::Text("true"))],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/aggregate/qualify/test_qualify.test.
+    Template {
+        abbr: "qual",
+        desc: "first row per group with QUALIFY",
+        body: "from $table$ select *\nqualify row_number() over (partition by $group$ order by $order$) = 1$END$;",
+        vars: &[("table", T), ("group", Fill::Complete), ("order", Fill::Complete)],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/show_select (SUMMARIZE).
+    Template {
+        abbr: "summ",
+        desc: "SUMMARIZE: stats for every column",
+        body: "summarize $table$$END$;",
+        vars: &[("table", T)],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/copy/csv (read_csv union_by_name).
+    Template {
+        abbr: "rcsv",
+        desc: "read CSV files by glob, matching columns by name",
+        body: "from read_csv('$path$', union_by_name = true)$END$;",
+        vars: &[("path", Fill::Text("data/*.csv"))],
+        only: None,
+        not: None,
+        duck: true,
+    },
+    // From duckdb/duckdb test/sql/copy/parquet (read_parquet union_by_name).
+    Template {
+        abbr: "rpq",
+        desc: "read Parquet files by glob, matching columns by name",
+        body: "from read_parquet('$path$', union_by_name = true)$END$;",
+        vars: &[("path", Fill::Text("data/*.parquet"))],
+        only: None,
+        not: None,
+        duck: true,
     },
 ];
 
 impl Template {
-    pub fn offered(&self, d: Dialect) -> bool {
-        self.only.is_none_or(|o| o == d) && self.not != Some(d)
+    pub fn offered(&self, d: Dialect, duckdb: bool) -> bool {
+        self.only.is_none_or(|o| o == d) && self.not != Some(d) && (!self.duck || duckdb)
     }
 }
 
@@ -237,7 +405,7 @@ mod tests {
 
     #[test]
     fn first_rows_template_follows_the_database() {
-        let names = |d| TEMPLATES.iter().filter(|t| t.offered(d)).map(|t| t.abbr).collect::<Vec<_>>();
+        let names = |d| TEMPLATES.iter().filter(|t| t.offered(d, false)).map(|t| t.abbr).collect::<Vec<_>>();
         assert!(names(Dialect::Postgres).contains(&"lim") && !names(Dialect::Postgres).contains(&"top"));
         assert!(names(Dialect::SqlServer).contains(&"top") && !names(Dialect::SqlServer).contains(&"lim"));
     }

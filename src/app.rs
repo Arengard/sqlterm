@@ -692,6 +692,8 @@ struct App {
     /// A connection being opened on a worker thread.
     connecting: Option<(usize, mpsc::Receiver<Connected>)>,
     job: Option<Job>,
+    /// Result column sizing (decimal places, wanted widths) for the key it was measured with.
+    res_sizing: Option<(ResSizingKey, Vec<usize>, Vec<usize>)>,
     /// Bumped whenever the active connection changes.
     generation: u64,
     expanded: bool,
@@ -1567,6 +1569,29 @@ fn load_schema(db: &mut dyn Db) -> anyhow::Result<Schema> {
 
 type Connected = anyhow::Result<(Box<dyn Db>, Vec<String>, Schema)>;
 
+type ResSizingKey = (usize, usize, usize, u8, bool, Option<(usize, bool)>, bool);
+
+/// A long value cut to what `cols` columns can show, keeping a line break after the cut so …⏎ still shows.
+/// Short values (under 1 KB, so every number) pass through untouched.
+fn clip(v: &str, cols: usize) -> std::borrow::Cow<'_, str> {
+    use unicode_width::UnicodeWidthChar;
+    if v.len() <= 1024 {
+        return v.into();
+    }
+    let mut used = 0;
+    for (at, c) in v.char_indices() {
+        if c == '\n' {
+            return v.into();
+        }
+        used += if matches!(c, '\r' | '\t') { 1 } else { c.width().unwrap_or(0) };
+        if used > cols {
+            let more = if v[at..].contains('\n') { "\n" } else { "" };
+            return format!("{}{more}", &v[..at]).into();
+        }
+    }
+    v.into()
+}
+
 /// Explorer reads that run on a worker thread with the connection, which comes back with the result.
 enum JobOut {
     Schema(anyhow::Result<Schema>),
@@ -1713,6 +1738,7 @@ impl App {
             reselect: None,
             connecting: None,
             job: None,
+            res_sizing: None,
             generation: 0,
         }
     }
@@ -2098,6 +2124,7 @@ impl App {
         // A failed single statement keeps the previous result, as before scripts had tabs.
         if n > 0 {
             let max = self.settings.max_rows;
+            self.res_sizing = None;
             self.results = tables
                 .into_iter()
                 .map(|(sql, mut table)| {
@@ -3412,7 +3439,7 @@ impl App {
         let line: Vec<char> = self.editor.lines()[row].chars().collect();
         let start = (0..col).rev().take_while(|&i| line[i].is_alphanumeric() || line[i] == '_' || line[i] == '.').last().unwrap_or(col);
         let word: String = line[start..col].iter().collect();
-        if let Some(t) = snippet::TEMPLATES.iter().position(|t| t.abbr == word.to_lowercase() && t.offered(self.dialect)) {
+        if let Some(t) = snippet::TEMPLATES.iter().position(|t| t.abbr == word.to_lowercase() && t.offered(self.dialect, self.sql_dialect == Some("duckdb"))) {
             self.expand_template(t, word.chars().count());
             return true;
         }
@@ -3671,7 +3698,9 @@ impl App {
         match &qual {
             None => {
                 let mut ts: Vec<usize> = (0..snippet::TEMPLATES.len())
-                    .filter(|&i| snippet::TEMPLATES[i].abbr.starts_with(&lower) && snippet::TEMPLATES[i].offered(self.dialect))
+                    .filter(|&i| {
+                        snippet::TEMPLATES[i].abbr.starts_with(&lower) && snippet::TEMPLATES[i].offered(self.dialect, self.sql_dialect == Some("duckdb"))
+                    })
                     .collect();
                 ts.sort_by_key(|&i| snippet::TEMPLATES[i].abbr != lower);
                 for i in ts {
@@ -4471,6 +4500,7 @@ impl App {
             KeyCode::Char('x') if self.error.is_some() => self.error = None,
             KeyCode::Char('x') => {
                 self.results.clear();
+                self.res_sizing = None;
                 self.select_tab(0);
             }
             KeyCode::Char('v' | 'V') | KeyCode::Enter => {
@@ -4894,7 +4924,11 @@ impl App {
                     KeyCode::Right | KeyCode::Char('l' | ' ') if field == Field::Type => form.cycle_kind(1),
                     KeyCode::Char('t') if ctrl => {
                         form.error = None;
-                        match form.validate().map_err(|(f, e)| (Some(f), e)).and_then(|_| db::open_with_notes(&form.url()).map_err(|e| (Some(form.blame(&format!("{e:#}"))), format!("{e:#}")))) {
+                        match form
+                            .validate()
+                            .map_err(|(f, e)| (Some(f), e))
+                            .and_then(|_| db::open_with_notes(&form.url()).map_err(|e| (Some(form.blame(&format!("{e:#}"))), format!("{e:#}"))))
+                        {
                             Ok(_) => (form.bad, self.status) = (None, Ok("the connection works (enter saves it)".into())),
                             Err((f, e)) => (form.bad, form.error) = (f, Some(e)),
                         }
@@ -5467,12 +5501,45 @@ impl App {
         };
         let grouped = |i: usize| fmt && numeric(i) && !is_id(i);
         let sample = || t.rows.iter().take(1000);
-        let frac: Vec<usize> = (0..n)
-            .map(|i| match grouped(i) {
-                true => sample().filter(|r| show_number(&r[i], 0).is_some()).filter_map(|r| r[i].split_once('.').map(|(_, d)| d.len())).max().unwrap_or(0),
-                false => 0,
-            })
-            .collect();
+        let fit_all = current.is_some_and(|r| r.fit);
+        // Sizing scans 1000 rows × every column; it only changes with the result and these settings, so it's cached
+        // (re-measuring made each scroll key cost 9 ms on 200 columns).
+        let key = (t.rows.as_ptr() as usize, t.rows.len(), n, layout as u8, fmt, self.sort, fit_all);
+        let cached = self.res_sizing.as_ref().filter(|(k, ..)| *k == key).map(|(_, f, w)| (f.clone(), w.clone()));
+        let (frac, want) = match cached {
+            Some(fw) => fw,
+            None => {
+                let frac: Vec<usize> = (0..n)
+                    .map(|i| match grouped(i) {
+                        true => {
+                            sample().filter(|r| show_number(&r[i], 0).is_some()).filter_map(|r| r[i].split_once('.').map(|(_, d)| d.len())).max().unwrap_or(0)
+                        }
+                        false => 0,
+                    })
+                    .collect();
+                let show = |i: usize, v: &str| show_value(v, kind(i), grouped(i).then_some(frac[i]));
+                let suffix = |i: usize| {
+                    let glyph = if clean { type_glyph(kind(i), kinds.get(i).map_or("", |c| c.0.as_str())) } else { "" };
+                    let sort = match self.sort {
+                        Some((c, true)) if c == i => "▴",
+                        Some((c, false)) if c == i => "▾",
+                        _ => "",
+                    };
+                    [glyph, sort].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+                };
+                let want: Vec<usize> = (0..n)
+                    .map(|i| {
+                        let label = if types_line { kinds.get(i).map_or(0, |c| c.0.width()) } else { 0 };
+                        let head = t.headers[i].width() + suffix(i).width() + usize::from(!suffix(i).is_empty());
+                        // A multi-line value shows its first line and …⏎.
+                        let shown_w = |v: String| v.split_once('\n').map_or(v.width(), |(a, _)| a.width() + 2);
+                        sample().map(|r| shown_w(show(i, &clip(&r[i], 201)))).chain([head, label]).max().unwrap_or(0).clamp(3, 200)
+                    })
+                    .collect();
+                self.res_sizing = Some((key, frac.clone(), want.clone()));
+                (frac, want)
+            }
+        };
         let show = |i: usize, v: &str| show_value(v, kind(i), grouped(i).then_some(frac[i]));
         // The header's muted suffix: the type glyph (clean), the sort mark.
         let suffix = |i: usize| {
@@ -5486,17 +5553,7 @@ impl App {
         };
         // Size each column from a sample of rows, its header and its type label: at most 30% of the screen
         // (40% at least 20 wide), as wide as its content with =, or as set with < >.
-        let fit_all = current.is_some_and(|r| r.fit);
         let cap = if fit_all { 200 } else { (area.width as usize * 3 / 10).max(20) };
-        let want: Vec<usize> = (0..n)
-            .map(|i| {
-                let label = if types_line { kinds.get(i).map_or(0, |c| c.0.width()) } else { 0 };
-                let head = t.headers[i].width() + suffix(i).width() + usize::from(!suffix(i).is_empty());
-                // A multi-line value shows its first line and …⏎.
-                let shown_w = |v: String| v.split_once('\n').map_or(v.width(), |(a, _)| a.width() + 2);
-                sample().map(|r| shown_w(show(i, &r[i]))).chain([head, label]).max().unwrap_or(0).clamp(3, 200)
-            })
-            .collect();
         let set = |i: usize| current.and_then(|r| r.widths.get(i).copied().flatten());
         let mut widths: Vec<usize> = (0..n).map(|i| set(i).unwrap_or(want[i].min(cap))).collect();
         // Frozen columns stay on the left; the rest scroll so the cursor column is on screen.
@@ -5568,7 +5625,7 @@ impl App {
             for &i in &visible {
                 let v = &values[i];
                 let style = if v == db::NULL { muted } else { kind_style(kind(i), v) };
-                let shown = text(&show(i, v), widths[i], numeric(i));
+                let shown = text(&show(i, &clip(v, widths[i] + 2)), widths[i], numeric(i));
                 // ✓ / ✗ and the …⏎ of multi-line text are muted, the value keeps its color.
                 let spans: Vec<Span> = match shown.find(['✓', '✗']) {
                     Some(at) => {
@@ -6011,7 +6068,13 @@ impl App {
                         _ => val.to_string(),
                     };
                     let label = format!("{:>15}  ", fld.label(kind));
-                    let label = if form.bad == Some(fld) { label.fg(t.error).bold() } else if at { label.fg(t.accent).bold() } else { label.fg(t.muted) };
+                    let label = if form.bad == Some(fld) {
+                        label.fg(t.error).bold()
+                    } else if at {
+                        label.fg(t.accent).bold()
+                    } else {
+                        label.fg(t.muted)
+                    };
                     let mut spans = vec![label];
                     if at {
                         spans.push(Span::styled(format!("{shown}▏"), Style::new().fg(t.accent).bold()));
@@ -7068,6 +7131,103 @@ mod tests {
         assert_eq!(table_name("Café.parquet"), "caf_");
     }
 
+    /// Dumps the results pane, text and colors, for wide and huge-cell results at several positions and layouts,
+    /// to diff renders between builds: SNAP_DB=file.duckdb SNAP_OUT=out.txt cargo test render_snapshot -- --ignored.
+    #[test]
+    #[ignore]
+    fn render_snapshot() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (Ok(db), Ok(out)) = (std::env::var("SNAP_DB"), std::env::var("SNAP_OUT")) else { return };
+        let mut app = App::new(vec![("w".into(), db)]);
+        app.connect(0);
+        let mut term = Terminal::new(TestBackend::new(200, 50)).unwrap();
+        let mut dump = String::new();
+        for sql in [
+            "select * from wide",
+            "select * from fat",
+            "select i, js || chr(10) || 'more' as js2 from fat",
+            "select 1.5::decimal(10,3) a, 1234567 b, true c, null d",
+        ] {
+            app.execute(Some(sql.into()));
+            while app.running.is_some() {
+                app.poll_query();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            app.focus(Pane::Results);
+            for _layout in 0..5 {
+                for keys in ["", "jjjj", "<C-f>", "G", "gg", "wwwww", "bb", "<"] {
+                    if !keys.is_empty() {
+                        press(&mut app, keys);
+                    }
+                    term.draw(|f| app.draw(f)).unwrap();
+                    let buf = term.backend().buffer();
+                    dump += &format!("== {sql} {:?} {keys}\n", app.layout as u8);
+                    for y in 0..buf.area.height {
+                        for x in 0..buf.area.width {
+                            let c = &buf[(x, y)];
+                            dump += c.symbol();
+                        }
+                        dump += "\n";
+                    }
+                    dump += &format!("{:?}\n", buf.content().iter().map(|c| (c.fg, c.bg, c.modifier)).collect::<Vec<_>>().len());
+                    let styles: Vec<String> = buf.content().iter().map(|c| format!("{:?}{:?}{:?}", c.fg, c.bg, c.modifier)).collect();
+                    dump += &styles.join("|");
+                    dump += "\n";
+                }
+                app.layout = app.layout.next();
+            }
+        }
+        std::fs::write(out, dump).unwrap();
+    }
+
+    /// Writes the results pane in a few themes as HTML, for before/after screenshots: SHOT_OUT=file.html.
+    #[test]
+    #[ignore]
+    fn theme_shots() {
+        use ratatui::{Terminal, backend::TestBackend, style::Color};
+        let Ok(out) = std::env::var("SHOT_OUT") else { return };
+        let css = |c: Color, dflt: &str| match c {
+            Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+            _ => dflt.to_string(),
+        };
+        let mut html = String::from("<html><body style='margin:0;background:#888;font:13px Menlo,monospace'>");
+        for name in ["nord", "solarized-light", "ayu-light"] {
+            theme::set(theme::find(name).unwrap());
+            let mut app = App::new(vec![("m".into(), ":memory:".into())]);
+            app.connect(0);
+            app.focus(Pane::Query);
+            app.set_query("select 1 as id, null as note, -42.5 as delta, true as ok, timestamp '2026-01-02 03:04' as at, 'abc' as name union all select 2, 'x', 7.25, false, null, null union all select 3, null, 1200.0, null, timestamp '2026-02-03 04:05', 'z'");
+            app.execute(None);
+            while app.running.is_some() {
+                app.poll_query();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            app.focus(Pane::Results);
+            press(&mut app, "jl");
+            let mut term = Terminal::new(TestBackend::new(110, 22)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            let t = theme::get();
+            html += &format!("<div style='padding:6px;color:#fff'>{name}</div><pre style='margin:0 0 12px 0;line-height:1.25'>");
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    let c = &buf[(x, y)];
+                    let (mut fg, mut bg) = (css(c.fg, &css(t.fg, "#ddd")), css(c.bg, &css(t.bg, "#111")));
+                    if c.modifier.contains(Modifier::REVERSED) {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    let sym = c.symbol().replace('&', "&amp;").replace('<', "&lt;");
+                    let bold = if c.modifier.contains(Modifier::BOLD) { "font-weight:bold;" } else { "" };
+                    html += &format!("<span style='color:{fg};background:{bg};{bold}'>{sym}</span>");
+                }
+                html += "\n";
+            }
+            html += "</pre>";
+        }
+        theme::set(0);
+        std::fs::write(out, html + "</body></html>").unwrap();
+    }
+
     #[test]
     fn themes_paint_screen_and_popups() {
         use ratatui::{Terminal, backend::TestBackend};
@@ -7245,6 +7405,110 @@ mod tests {
             assert!(items.ends_with(&["fk_a".to_string(), "fk_b".to_string()]), "{q}: {items:?}");
             press(&mut app, "<Esc><Esc>");
         }
+    }
+
+
+    /// Every DuckDB template, typed and filled by keys on in-memory DuckDB, runs and gives the rows DuckDB's own
+    /// sqllogictest for that syntax expects (data from the same test files).
+    #[test]
+    fn duckdb_templates_run_like_duckdbs_tests() {
+        let mut app = App::new(vec![("m".into(), ":memory:".into())]);
+        app.connect(0);
+        let dir = std::env::temp_dir().join(format!("sqlterm-tpl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().to_string();
+        let db = app.db.as_mut().unwrap();
+        for s in [
+            // test/sql/pivot/top_level_pivot_syntax.test
+            "CREATE TABLE sales(empid INT, amount INT, mon TEXT)",
+            "INSERT INTO sales VALUES (1,10000,'1-JAN'),(1,400,'1-JAN'),(2,4500,'1-JAN'),(2,35000,'1-JAN'),(1,5000,'2-FEB'),(1,3000,'2-FEB'),(2,200,'2-FEB'),(2,90500,'2-FEB'),(1,6000,'3-MAR'),(1,5000,'3-MAR'),(2,2500,'3-MAR'),(2,9500,'3-MAR'),(1,8000,'4-APR'),(1,10000,'4-APR'),(2,800,'4-APR'),(2,4500,'4-APR')",
+            // test/sql/pivot/test_unpivot.test
+            "CREATE TABLE wide(empid INT, dept TEXT, Jan INT, Feb INT, Mar INT, April INT)",
+            "INSERT INTO wide VALUES (1,'electronics',100,200,300,100),(2,'clothes',100,300,150,200),(3,'cars',200,400,100,50)",
+            // test/sql/join/asof/test_asof_join.test
+            "CREATE TABLE prices(\"when\" TIMESTAMP, symbol INT, price INT)",
+            "INSERT INTO prices VALUES ('2020-01-01 00:00:00', 1, 42)",
+            "CREATE TABLE trades(\"when\" TIMESTAMP, symbol INT)",
+            "INSERT INTO trades VALUES ('2020-01-01 00:00:03', 1)",
+            "CREATE TABLE lists(id INT, xs INT[])",
+            "INSERT INTO lists VALUES (1, [1, 2]), (2, [3])",
+            "CREATE TABLE nest(obj STRUCT(a INT, b STRUCT(c INT)))",
+            "INSERT INTO nest VALUES ({'a': 1, 'b': {'c': 2}})",
+            "CREATE TABLE fruit_tbl AS SELECT ['apple', 'banana', 'cherry', 'kiwi', 'mango'] fruits",
+        ] {
+            db.query(s).unwrap();
+        }
+        db.query(&format!("COPY (SELECT 1 AS a) TO '{d}/p1.csv'")).unwrap();
+        db.query(&format!("COPY (SELECT 2 AS a, 'x' AS b) TO '{d}/p2.csv'")).unwrap();
+        db.query(&format!("COPY (SELECT 1 AS a) TO '{d}/p1.parquet'")).unwrap();
+        db.query(&format!("COPY (SELECT 2 AS a, 'x' AS b) TO '{d}/p2.parquet'")).unwrap();
+        app.reload_objects();
+        app.focus(Pane::Query);
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cases: Vec<(&str, String, Vec<Vec<String>>)> = vec![
+            ("piv", "sales<Tab>mon<Tab><Tab>amount<Tab>".into(), vec![n(&["1", "10400", "8000", "11000", "18000"]), n(&["2", "39500", "90700", "12000", "5300"])]),
+            ("pivg", "sales<Tab>mon<Tab><Tab>amount<Tab>empid<Tab>".into(), vec![n(&["1", "10400", "8000", "11000", "18000"]), n(&["2", "39500", "90700", "12000", "5300"])]),
+            ("unpiv", "wide<Tab>jan, feb, mar, april<Tab>month<Tab>sales<Tab>".into(), {
+                let mut r = vec![];
+                for (e, dept, v) in [("1", "electronics", ["100", "200", "300", "100"]), ("2", "clothes", ["100", "300", "150", "200"]), ("3", "cars", ["200", "400", "100", "50"])] {
+                    for (m, x) in ["Jan", "Feb", "Mar", "April"].iter().zip(v) {
+                        r.push(n(&[e, dept, m, x]));
+                    }
+                }
+                r
+            }),
+            ("unn", "lists<Tab>xs<Tab>".into(), vec![n(&["1"]), n(&["2"]), n(&["3"])]),
+            ("unnr", "nest<Tab>obj<Tab>".into(), vec![n(&["1", "2"])]),
+            ("asof", "trades<Tab>prices<Tab>symbol<Tab>\"when\"<Tab>".into(), vec![n(&["2020-01-01 00:00:03", "1", "2020-01-01 00:00:00", "1", "42"])]),
+            ("cols", "trades<Tab>sym.*<Tab>".into(), vec![n(&["1"])]),
+            ("excl", "prices<Tab>\"when\", symbol<Tab>".into(), vec![n(&["42"])]),
+            ("repl", "prices<Tab>price * 2<Tab>price<Tab>".into(), vec![n(&["2020-01-01 00:00:00", "1", "84"])]),
+            ("lc", "fruit<Tab>(select fruits from fruit_tbl)<Tab>contains(fruit, 'a')<Tab>".into(), vec![n(&["[apple, banana, mango]"])]),
+            ("qual", "sales<Tab>empid<Tab>amount desc<Tab>".into(), vec![n(&["1", "10000", "1-JAN"]), n(&["2", "90500", "2-FEB"])]),
+            ("rcsv", format!("{d}/p*.csv<Tab>"), vec![n(&["1", "\0"]), n(&["2", "x"])]),
+            ("rpq", format!("{d}/p*.parquet<Tab>"), vec![n(&["1", "\0"]), n(&["2", "x"])]),
+        ];
+        for (abbr, keys, mut want) in cases {
+            app.set_query("");
+            press(&mut app, &format!("i{abbr}<Tab>"));
+            assert!(app.snippet.is_some(), "{abbr} did not expand");
+            // Put each stop's value in and move on (typed keys through the completion menu are covered by the pty check).
+            for part in keys.split_inclusive("<Tab>") {
+                let text = part.trim_end_matches("<Tab>");
+                if !text.is_empty() {
+                    app.editor.insert_str(text);
+                    app.completion = None;
+                }
+                if part.ends_with("<Tab>") {
+                    press(&mut app, "<Tab>");
+                }
+            }
+            assert!(app.snippet.is_none(), "{abbr}: Tab stops left over in {:?}", app.editor.lines());
+            let sql = app.editor.lines().join("\n");
+            let mut got = app.db.as_mut().unwrap().query(&sql).unwrap_or_else(|e| panic!("{abbr}: {sql}\n{e}")).rows;
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "{abbr}: {sql}");
+        }
+        // SUMMARIZE: one row per column of the table.
+        app.set_query("");
+        press(&mut app, "isumm<Tab>");
+        app.editor.insert_str("wide");
+        app.completion = None;
+        press(&mut app, "<Tab>");
+        let sql = app.editor.lines().join("\n");
+        assert_eq!(app.db.as_mut().unwrap().query(&sql).unwrap().rows.len(), 6, "{sql}");
+        // Offered on DuckDB only, and no abbreviation is taken twice.
+        let duck: Vec<&str> = snippet::TEMPLATES.iter().filter(|t| t.offered(db::Dialect::Standard, true) && !t.offered(db::Dialect::Standard, false)).map(|t| t.abbr).collect();
+        assert_eq!(duck.len(), 14);
+        for d in [db::Dialect::Postgres, db::Dialect::Sqlite, db::Dialect::MySql, db::Dialect::SqlServer, db::Dialect::Standard] {
+            assert!(!snippet::TEMPLATES.iter().any(|t| duck.contains(&t.abbr) && t.offered(d, false)));
+        }
+        let mut abbrs: Vec<&str> = snippet::TEMPLATES.iter().map(|t| t.abbr).collect();
+        abbrs.sort();
+        abbrs.dedup();
+        assert_eq!(abbrs.len(), snippet::TEMPLATES.len(), "duplicate abbreviation");
+        _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

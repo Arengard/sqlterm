@@ -119,6 +119,55 @@ impl Db for MySql {
         true
     }
 
+    /// LOAD DATA LOCAL INFILE: one stream instead of INSERT round-trips. Skipped (None) when the server has
+    /// local_infile off. LOCAL loads turn bad values into warnings, so any warning fails the copy instead.
+    fn bulk_load(&mut self, table: &str, types: &[String], rows: &[Vec<String>]) -> Option<Result<()>> {
+        let on = self.conn.query_first::<String, _>("SELECT @@local_infile").ok().flatten().is_some_and(|v| v == "1");
+        if !on {
+            return None;
+        }
+        let bools: Vec<bool> = types.iter().map(|t| t.eq_ignore_ascii_case("boolean")).collect();
+        let mut data = Vec::with_capacity(rows.len() * 64);
+        for r in rows {
+            for (i, v) in r.iter().enumerate() {
+                if i > 0 {
+                    data.push(b'\t');
+                }
+                if v == super::NULL {
+                    data.extend_from_slice(b"\\N");
+                } else if bools[i] {
+                    data.push(if matches!(v.to_lowercase().as_str(), "true" | "t" | "1" | "yes") { b'1' } else { b'0' });
+                } else {
+                    for b in v.bytes() {
+                        match b {
+                            b'\\' => data.extend_from_slice(b"\\\\"),
+                            b'\t' => data.extend_from_slice(b"\\t"),
+                            b'\n' => data.extend_from_slice(b"\\n"),
+                            b'\r' => data.extend_from_slice(b"\\r"),
+                            b => data.push(b),
+                        }
+                    }
+                }
+            }
+            data.push(b'\n');
+        }
+        let mut data = Some(data);
+        self.conn.set_local_infile_handler(Some(mysql::LocalInfileHandler::new(move |_, w| {
+            use std::io::Write;
+            w.write_all(&data.take().unwrap_or_default())
+        })));
+        let sql = format!("LOAD DATA LOCAL INFILE 'sqlterm' INTO TABLE `{}` CHARACTER SET utf8mb4", table.replace('`', "``"));
+        let load = self.conn.query_drop(sql).map_err(anyhow::Error::from).and_then(|_| {
+            let warnings: Vec<(String, u32, String)> = self.conn.query("SHOW WARNINGS")?;
+            match warnings.first() {
+                Some((_, code, msg)) => anyhow::bail!("MySQL changed a value while loading ({code}: {msg}; {} warnings)", warnings.len()),
+                None => Ok(()),
+            }
+        });
+        self.conn.set_local_infile_handler(None);
+        Some(load)
+    }
+
     fn column_types(&self) -> &'static [&'static str] {
         &[
             "int",
@@ -141,6 +190,23 @@ impl Db for MySql {
             "blob",
             "int auto_increment primary key",
         ]
+    }
+
+    fn query_each(&mut self, sql: &str, chunk: usize, f: &mut dyn FnMut(Vec<Vec<String>>) -> Result<()>) -> Result<()> {
+        let mut result = self.conn.query_iter(sql)?;
+        let Some(set) = result.iter() else { return Ok(()) };
+        let binary: Vec<bool> = set.columns().as_ref().iter().map(|c| matches!(type_name(c), "blob" | "binary" | "varbinary" | "geometry")).collect();
+        let mut buf = Vec::with_capacity(chunk);
+        for row in set {
+            buf.push(row?.unwrap().into_iter().zip(&binary).map(|(v, &b)| fmt_value(v, b)).collect());
+            if buf.len() == chunk {
+                f(std::mem::take(&mut buf))?;
+            }
+        }
+        if !buf.is_empty() {
+            f(buf)?;
+        }
+        Ok(())
     }
 
     fn query(&mut self, sql: &str) -> Result<Table> {

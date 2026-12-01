@@ -158,63 +158,102 @@ pub fn copy_table(src: &mut dyn Db, schema: &str, table: &str, dst: &mut dyn Db)
         defs.push(format!("  PRIMARY KEY ({})", pk.iter().map(|c| quote_ident(q, c)).collect::<Vec<_>>().join(", ")));
     }
     let target = quote_ident(q, table);
-    // shortcut: reads the whole table into memory; stream in pages if multi-GB tables need copying.
     let sq = src.quote();
-    let rows = src
-        .query(&format!(
-            "SELECT {} FROM {}.{}",
-            cols.iter().map(|(c, _)| quote_ident(sq, c)).collect::<Vec<_>>().join(", "),
-            quote_ident(sq, schema),
-            quote_ident(sq, table)
-        ))?
-        .rows;
+    let select = format!(
+        "SELECT {} FROM {}.{}",
+        cols.iter().map(|(c, _)| quote_ident(sq, c)).collect::<Vec<_>>().join(", "),
+        quote_ident(sq, schema),
+        quote_ident(sq, table)
+    );
     dst.query(&format!("CREATE TABLE {target} (\n{}\n)", defs.join(",\n")))?;
-    let insert = |dst: &mut dyn Db| -> Result<()> {
-        // One transaction, so the server commits once; batches of up to 1000 rows (SQL Server's VALUES limit) or ~1 MB.
-        let head = format!("INSERT INTO {target} ({}) VALUES ", names.join(", "));
-        // ClickHouse and Trino have no transactions; there a failed copy is still undone by dropping the table.
-        let tx = dst.query(if d == Dialect::SqlServer { "BEGIN TRANSACTION" } else { "BEGIN" }).is_ok();
-        let run = |dst: &mut dyn Db| -> Result<()> {
-            let mut sql = head.clone();
-            let mut n = 0;
-            for r in &rows {
-                if n > 0 {
-                    sql.push_str(", ");
+    // INSERT batches of 1000 rows (SQL Server's VALUES limit) or ~1 MB per round-trip; MySQL takes one statement up
+    // to half its packet size (only used when LOAD DATA LOCAL is off). Several statements per round-trip was
+    // measured slower on SQL Server, so each batch is one statement.
+    let head = format!("INSERT INTO {target} ({}) VALUES ", names.join(", "));
+    let per_trip = match d {
+        Dialect::MySql => dst
+            .query("SELECT @@max_allowed_packet")
+            .ok()
+            .and_then(|t| t.rows.first().and_then(|r| r[0].parse::<usize>().ok()))
+            .map_or(1 << 20, |p| (p / 2).clamp(1 << 20, 16 << 20)),
+        _ => 1 << 20,
+    };
+    let rows_per_stmt = if matches!(d, Dialect::MySql) { usize::MAX } else { 1000 };
+    let insert = |dst: &mut dyn Db, rows: &[Vec<String>]| -> Result<()> {
+        let mut sql = String::new();
+        let mut n = 0;
+        for r in rows {
+            if n == 0 {
+                if !sql.is_empty() {
+                    sql.push_str(";\n");
                 }
-                sql.push('(');
-                sql.push_str(&r.iter().zip(&tys).map(|(v, t)| value(v, t, d)).collect::<Vec<_>>().join(", "));
-                sql.push(')');
-                n += 1;
-                if n == 1000 || sql.len() > 1 << 20 {
-                    dst.query(&sql)?;
-                    sql.truncate(head.len());
-                    n = 0;
-                }
+                sql.push_str(&head);
+            } else {
+                sql.push_str(", ");
             }
-            if n > 0 {
+            sql.push('(');
+            sql.push_str(&r.iter().zip(&tys).map(|(v, t)| value(v, t, d)).collect::<Vec<_>>().join(", "));
+            sql.push(')');
+            n += 1;
+            if n == rows_per_stmt || sql.len() > per_trip {
                 dst.query(&sql)?;
+                sql.clear();
+                n = 0;
             }
-            Ok(())
-        };
-        match run(dst) {
-            Ok(()) if tx => dst.query("COMMIT").map(drop),
-            Ok(()) => Ok(()),
+        }
+        if !sql.is_empty() {
+            dst.query(&sql)?;
+        }
+        Ok(())
+    };
+    // The source is read in chunks on its own thread while the destination writes the previous one:
+    // a table of any size copies in bounded memory (two chunks in flight), with reading and writing overlapped.
+    let mut copied = 0usize;
+    let mut fill = |dst: &mut dyn Db| -> Result<()> {
+        // One transaction, so the server commits once. ClickHouse and Trino have none; there a failed copy
+        // is still undone by dropping the table.
+        let tx = dst.query(if d == Dialect::SqlServer { "BEGIN TRANSACTION" } else { "BEGIN" }).is_ok();
+        let run = std::thread::scope(|s| -> Result<()> {
+            let (send, recv) = std::sync::mpsc::sync_channel::<Vec<Vec<String>>>(1);
+            let (src, select) = (&mut *src, &select);
+            let reader = s.spawn(move || src.query_each(select, 100_000, &mut |rows| send.send(rows).map_err(|_| anyhow::anyhow!("copy stopped"))));
+            let mut next = || {
+                let rows = recv.recv().ok()?;
+                copied += rows.len();
+                Some(rows)
+            };
+            let wrote = match dst.bulk_stream(table, &types, &mut next) {
+                Some(r) => r,
+                None => (|| {
+                    while let Some(rows) = next() {
+                        match dst.bulk_load(table, &types, &rows) {
+                            Some(r) => r?,
+                            None => insert(dst, &rows)?,
+                        }
+                    }
+                    Ok(())
+                })(),
+            };
+            // Stop the reader if writing failed, then report whichever failed first.
+            drop(next);
+            drop(recv);
+            let read = reader.join().map_err(|_| anyhow::anyhow!("reading the source panicked"))?;
+            wrote?;
+            read
+        });
+        match run {
+            Ok(()) if tx => dst.query("COMMIT").map(drop)?,
+            Ok(()) => {}
             Err(e) => {
                 if tx {
                     _ = dst.query("ROLLBACK");
                 }
-                Err(e)
+                return Err(e);
             }
         }
-    };
-    let fill = |dst: &mut dyn Db| -> Result<()> {
-        match dst.bulk_load(table, &types, &rows) {
-            Some(r) => r?,
-            None => insert(dst)?,
-        }
         let n = dst.query(&format!("SELECT COUNT(*) FROM {target}"))?.rows.first().and_then(|r| r[0].parse::<usize>().ok()).unwrap_or(0);
-        if n != rows.len() {
-            bail!("copied {n} of {} rows", rows.len());
+        if n != copied {
+            bail!("copied {n} of {copied} rows");
         }
         Ok(())
     };
@@ -222,7 +261,7 @@ pub fn copy_table(src: &mut dyn Db, schema: &str, table: &str, dst: &mut dyn Db)
         _ = dst.query(&format!("DROP TABLE {target}"));
         return Err(e.context("copy failed, so the new table was removed"));
     }
-    Ok(rows.len())
+    Ok(copied)
 }
 
 #[cfg(test)]
@@ -317,6 +356,61 @@ mod tests {
                 _ = src.query("DROP TABLE cp_src");
                 _ = dst.query("DROP TABLE cp_src");
             }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// Copies a table full of awkward values to each URL and compares per-column checksums on both sides:
+    /// `SQLTERM_COPY_URLS="url..." SQLTERM_COPY_ROWS=1000000 cargo test --release copy_checksum -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn copy_checksum() {
+        let n: usize = std::env::var("SQLTERM_COPY_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+        let open = |u: &str| super::super::open(u).unwrap_or_else(|e| panic!("{u}: {e:#}"));
+        let mut src = open(":memory:");
+        src.query(&format!(
+            "CREATE TABLE ck AS SELECT i::INTEGER AS id, \
+             CASE WHEN i % 7 = 0 THEN NULL ELSE 'naïve ' || i || CASE WHEN i % 5 = 0 THEN e'\\ttab\\nline\\\\back' ELSE '' END || ' 🦆' END AS name, \
+             CASE WHEN i % 11 = 0 THEN NULL ELSE ((i % 100000) / 100.0)::DECIMAL(12,2) END AS price, \
+             CASE WHEN i % 13 = 0 THEN NULL ELSE i % 2 = 0 END AS ok, \
+             TIMESTAMP '2024-01-01 00:00:00' + to_seconds(i) AS ts FROM range({n}) t(i)"
+        ))
+        .unwrap();
+        src.query("ALTER TABLE ck ADD PRIMARY KEY (id)").unwrap();
+        // Portable checksums: row count, id sum, non-null counts, name lengths, price sum, true count, latest time.
+        let sums = |db: &mut dyn Db| -> Vec<String> {
+            let (len, b, epoch) = match db.dialect() {
+                // len() counts UTF-16 units: each name's one 🦆 counts twice there.
+                Dialect::SqlServer => ("len(name + 'x') - 2", "CAST(ok AS int)", "max(datediff_big(second, '1970-01-01', CAST(ts AS datetime2)))"),
+                Dialect::MySql => ("char_length(name)", "ok", "max(unix_timestamp(ts))"),
+                Dialect::Sqlite => ("length(name)", "ok", "max(CAST(strftime('%s', ts) AS integer))"),
+                Dialect::Postgres => ("char_length(name)", "ok::int", "extract(epoch from max(ts))::bigint"),
+                _ => ("length(name)", "ok::int", "max(epoch(ts))::bigint"),
+            };
+            let big = if db.dialect() == Dialect::MySql { "signed" } else { "bigint" };
+            let sql = format!("SELECT count(*), sum(CAST(id AS {big})), count(name), sum({len}), count(price), sum(price), sum({b}), {epoch} FROM ck");
+            db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e:#}")).rows.remove(0).into_iter().map(|v| if v.contains('.') { v.trim_end_matches('0').trim_end_matches('.').to_string() } else { v }).collect()
+        };
+        let want = sums(&mut *src);
+        let mut failed = vec![];
+        for url in std::env::var("SQLTERM_COPY_URLS").unwrap().split_whitespace() {
+            let mut dst = open(url);
+            _ = dst.query("DROP TABLE ck");
+            let t = std::time::Instant::now();
+            let got = copy_table(&mut *src, "main", "ck", &mut *dst).map(|_| sums(&mut *dst));
+            let name = url.split("://").next().unwrap_or(url);
+            match got {
+                Ok(g) if g == want => println!("ok   {name:>10} {n} rows in {:.2?}", t.elapsed()),
+                Ok(g) => {
+                    println!("FAIL {name:>10} {g:?} != {want:?}");
+                    failed.push(name.to_string());
+                }
+                Err(e) => {
+                    println!("FAIL {name:>10} {e:#}");
+                    failed.push(name.to_string());
+                }
+            }
+            _ = dst.query("DROP TABLE ck");
         }
         assert!(failed.is_empty(), "{failed:?}");
     }

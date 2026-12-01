@@ -102,7 +102,8 @@ pub fn save_settings(settings: &Settings) -> Result<()> {
 
 fn store_path(file: &str) -> Result<PathBuf> {
     // Tests must never touch the user's saved connections.
-    let config = if cfg!(test) { std::env::temp_dir().join(format!("sqlterm-test-{}", std::process::id())) } else { dirs::config_dir().context("no config dir")? };
+    let config =
+        if cfg!(test) { std::env::temp_dir().join(format!("sqlterm-test-{}", std::process::id())) } else { dirs::config_dir().context("no config dir")? };
     let dir = config.join("sqlterm");
     // The app was called rlduck: carry its connections, history and settings over once.
     if !dir.exists() && config.join("rlduck").is_dir() {

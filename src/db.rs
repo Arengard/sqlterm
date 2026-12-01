@@ -436,6 +436,22 @@ pub trait Db: Send {
         None
     }
 
+    /// Loads every chunk `next` yields in one bulk operation; None (before calling `next`) where there's none.
+    fn bulk_stream(&mut self, _table: &str, _types: &[String], _next: &mut dyn FnMut() -> Option<Vec<Vec<String>>>) -> Option<Result<()>> {
+        None
+    }
+
+    /// Runs a query and hands its rows to `f` in chunks of up to `chunk`, all of them (no row limit).
+    /// Drivers that can stream override this, so copying a table never holds all of it in memory.
+    fn query_each(&mut self, sql: &str, chunk: usize, f: &mut dyn FnMut(Vec<Vec<String>>) -> Result<()>) -> Result<()> {
+        let mut rows = self.query(sql)?.rows;
+        while !rows.is_empty() {
+            let rest = rows.split_off(rows.len().min(chunk));
+            f(std::mem::replace(&mut rows, rest))?;
+        }
+        Ok(())
+    }
+
     /// Databases on this server a table in `schema` can be moved to.
     fn move_targets(&mut self, _schema: &str) -> Result<Vec<String>> {
         bail!("moving a table to another database works on SQL Server, MySQL and MariaDB")
@@ -1083,6 +1099,23 @@ impl Db for duckdb::Connection {
         }
         Ok(Table { headers, rows: out, types })
     }
+
+    fn query_each(&mut self, sql: &str, chunk: usize, f: &mut dyn FnMut(Vec<Vec<String>>) -> Result<()>) -> Result<()> {
+        let mut stmt = self.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        let n = rows.as_ref().map_or(0, |s| s.column_count());
+        let mut buf = Vec::with_capacity(chunk);
+        while let Some(r) = rows.next()? {
+            buf.push((0..n).map(|i| r.get::<_, duckdb::types::Value>(i).map(fmt_duck)).collect::<Result<_, _>>()?);
+            if buf.len() == chunk {
+                f(std::mem::take(&mut buf))?;
+            }
+        }
+        if !buf.is_empty() {
+            f(buf)?;
+        }
+        Ok(())
+    }
 }
 
 fn fmt_duck(v: duckdb::types::Value) -> String {
@@ -1151,6 +1184,23 @@ impl Db for rusqlite::Connection {
             out.push((0..headers.len()).map(|i| r.get_ref(i).map(fmt_sqlite)).collect::<Result<_, _>>()?);
         }
         Ok(Table { headers, rows: out, types })
+    }
+
+    fn query_each(&mut self, sql: &str, chunk: usize, f: &mut dyn FnMut(Vec<Vec<String>>) -> Result<()>) -> Result<()> {
+        let mut stmt = self.prepare(sql)?;
+        let n = stmt.column_count();
+        let mut rows = stmt.query([])?;
+        let mut buf = Vec::with_capacity(chunk);
+        while let Some(r) = rows.next()? {
+            buf.push((0..n).map(|i| r.get_ref(i).map(fmt_sqlite)).collect::<Result<_, _>>()?);
+            if buf.len() == chunk {
+                f(std::mem::take(&mut buf))?;
+            }
+        }
+        if !buf.is_empty() {
+            f(buf)?;
+        }
+        Ok(())
     }
 
     fn object_queries(&self) -> Vec<String> {
@@ -1271,9 +1321,11 @@ impl Pg {
             return Ok(None);
         }
         // Inside an open transaction a cancel would abort it, so there the rest is read and dropped instead.
-        let in_tx = self.client.simple_query("SELECT now() <> statement_timestamp()")?.iter().any(|m| {
-            matches!(m, postgres::SimpleQueryMessage::Row(r) if r.get(0) == Some("t"))
-        });
+        let in_tx = self
+            .client
+            .simple_query("SELECT now() <> statement_timestamp()")?
+            .iter()
+            .any(|m| matches!(m, postgres::SimpleQueryMessage::Row(r) if r.get(0) == Some("t")));
         let keep = rows_to_keep();
         let mut rows = vec![];
         let mut cancelled = false;
@@ -1368,12 +1420,19 @@ impl Db for Pg {
     }
 
     /// COPY FROM STDIN in text format: one statement, no SQL to parse per row.
-    fn bulk_load(&mut self, table: &str, _types: &[String], rows: &[Vec<String>]) -> Option<Result<()>> {
+    fn bulk_load(&mut self, table: &str, types: &[String], rows: &[Vec<String>]) -> Option<Result<()>> {
+        let mut once = Some(rows.to_vec());
+        self.bulk_stream(table, types, &mut || once.take())
+    }
+
+    /// One COPY for every chunk, so a streamed copy pays its round-trips once.
+    fn bulk_stream(&mut self, table: &str, _types: &[String], next: &mut dyn FnMut() -> Option<Vec<Vec<String>>>) -> Option<Result<()>> {
         use std::io::Write;
         let mut load = || -> Result<()> {
             let mut w = self.client.copy_in(&format!("COPY {} FROM STDIN", ident(table)))?;
             let mut line = String::new();
-            for r in rows {
+            while let Some(rows) = next() {
+            for r in &rows {
                 line.clear();
                 for (i, v) in r.iter().enumerate() {
                     if i > 0 {
@@ -1395,6 +1454,7 @@ impl Db for Pg {
                 }
                 line.push('\n');
                 w.write_all(line.as_bytes())?;
+            }
             }
             w.finish()?;
             Ok(())
@@ -1440,6 +1500,35 @@ impl Db for Pg {
             "serial primary key",
             "bigint generated always as identity primary key",
         ]
+    }
+
+    fn query_each(&mut self, sql: &str, chunk: usize, f: &mut dyn FnMut(Vec<Vec<String>>) -> Result<()>) -> Result<()> {
+        use std::io::BufRead;
+        let Some(body) = plain_query(sql) else {
+            let mut rows = self.query(sql)?.rows;
+            while !rows.is_empty() {
+                let rest = rows.split_off(rows.len().min(chunk));
+                f(std::mem::replace(&mut rows, rest))?;
+            }
+            return Ok(());
+        };
+        let mut reader = self.client.copy_out(&format!("COPY ({body}) TO STDOUT"))?;
+        let (mut buf, mut line) = (Vec::with_capacity(chunk), Vec::new());
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line)).into_owned();
+            buf.push(text.split('\t').map(copy_text_value).collect());
+            if buf.len() == chunk {
+                f(std::mem::take(&mut buf))?;
+            }
+        }
+        if !buf.is_empty() {
+            f(buf)?;
+        }
+        Ok(())
     }
 
     fn canceller(&self) -> Option<Canceller> {
@@ -1646,7 +1735,8 @@ impl Db for Mssql {
         // SET ROWCOUNT stops a lone SELECT at the row limit on the server; the driver can't cancel, so without it
         // every row was read (12 s for 10M). Reset in the same batch, and again if the batch failed part way.
         let keep = rows_to_keep();
-        let limited = plain_query(sql).filter(|_| keep < usize::MAX && keep <= i32::MAX as usize).map(|q| format!("SET ROWCOUNT {keep};\n{q};\nSET ROWCOUNT 0;"));
+        let limited =
+            plain_query(sql).filter(|_| keep < usize::MAX && keep <= i32::MAX as usize).map(|q| format!("SET ROWCOUNT {keep};\n{q};\nSET ROWCOUNT 0;"));
         let out = self.run(limited.as_deref().unwrap_or(sql));
         if limited.is_some() && out.is_err() {
             _ = self.run("SET ROWCOUNT 0");

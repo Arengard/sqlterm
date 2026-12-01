@@ -421,7 +421,15 @@ mod tests {
     fn live_every_form_type_connects() {
         const PW: &str = "St0ng!Pass;w/rd";
         let s = |kind_name: &str, port: &str, user: &str, pw: &str, db: &str, opts: &str| {
-            let v = Values { host: "127.0.0.1".into(), port: port.into(), user: user.into(), password: pw.into(), database: db.into(), options: opts.into(), ..Default::default() };
+            let v = Values {
+                host: "127.0.0.1".into(),
+                port: port.into(),
+                user: user.into(),
+                password: pw.into(),
+                database: db.into(),
+                options: opts.into(),
+                ..Default::default()
+            };
             (kind_name.to_string(), v)
         };
         let mut cases = vec![
@@ -467,8 +475,12 @@ mod tests {
     #[ignore]
     fn bench_big_result() {
         crate::db::set_row_limit(10_000);
-        let all = ["postgres://postgres:pw@127.0.0.1:35432/app", "mysql://root:pw@127.0.0.1:33306/app",
-            "sqlserver://127.0.0.1:31433;user=sa;password=Str0ng!pw;databaseName=master;trustServerCertificate=true", "clickhouse://me:pw@127.0.0.1:38123/default"];
+        let all = [
+            "postgres://postgres:pw@127.0.0.1:35432/app",
+            "mysql://root:pw@127.0.0.1:33306/app",
+            "sqlserver://127.0.0.1:31433;user=sa;password=Str0ng!pw;databaseName=master;trustServerCertificate=true",
+            "clickhouse://me:pw@127.0.0.1:38123/default",
+        ];
         let only = std::env::var("BENCH_URL").ok();
         for url in all.into_iter().filter(|u| only.as_deref().is_none_or(|o| u.starts_with(o))) {
             let (mut db, _) = crate::db::open_with_notes(url).unwrap();
@@ -523,12 +535,50 @@ mod tests {
     #[ignore]
     fn live_snapshot() {
         let cases: &[(&str, &[&str])] = &[
-            ("postgres://postgres:pw@127.0.0.1:35432/app", &["select null::text a, '' b, E'x\\ty' c, '{1,NULL}'::int[] d, 1.50::numeric e", "select count(*) from (select * from big) s", "select 1; select 2 x", "select id from big order by id limit 3"]),
-            ("mysql://root:pw@127.0.0.1:33306/app", &["select null a, '' b, 'x\ty' c, 1.50 e, cast('{\"k\":1}' as json) j, x'DEAD' bin", "select count(*) from (select * from big) s", "select 1; select 2 x", "select id from big order by id limit 3", "select nope"]),
-            ("sqlserver://127.0.0.1:31433;user=sa;password=Str0ng!pw;databaseName=master;trustServerCertificate=true", &["select null a, '' b, N'žluť' c, cast(1.50 as decimal(5,2)) e, cast(0xDEAD as varbinary(2)) f", "select count(*) from (select * from big) s", "select top 3 id from big order by id", "select 1/0 from big",
-                // ROWCOUNT must not leak past a failed limited query: 50 rows inserted, not 6.
-                "declare @t table(a int); insert @t select top 50 id from big; select count(*) from @t", "select 1; select 2 x"]),
-            ("clickhouse://me:pw@127.0.0.1:38123/default", &["select NULL a, '' b, 'x\ty' c, [1,2] d, toDecimal64(1.5, 2) e, 18446744073709551615 big", "select count() from (select * from big)", "select id from big order by id limit 3", "select 1 format TSV", "select nope", "create table if not exists tmp_s (a Int32) engine=Memory", "insert into tmp_s values (1)", "drop table tmp_s"]),
+            (
+                "postgres://postgres:pw@127.0.0.1:35432/app",
+                &[
+                    "select null::text a, '' b, E'x\\ty' c, '{1,NULL}'::int[] d, 1.50::numeric e",
+                    "select count(*) from (select * from big) s",
+                    "select 1; select 2 x",
+                    "select id from big order by id limit 3",
+                ],
+            ),
+            (
+                "mysql://root:pw@127.0.0.1:33306/app",
+                &[
+                    "select null a, '' b, 'x\ty' c, 1.50 e, cast('{\"k\":1}' as json) j, x'DEAD' bin",
+                    "select count(*) from (select * from big) s",
+                    "select 1; select 2 x",
+                    "select id from big order by id limit 3",
+                    "select nope",
+                ],
+            ),
+            (
+                "sqlserver://127.0.0.1:31433;user=sa;password=Str0ng!pw;databaseName=master;trustServerCertificate=true",
+                &[
+                    "select null a, '' b, N'žluť' c, cast(1.50 as decimal(5,2)) e, cast(0xDEAD as varbinary(2)) f",
+                    "select count(*) from (select * from big) s",
+                    "select top 3 id from big order by id",
+                    "select 1/0 from big",
+                    // ROWCOUNT must not leak past a failed limited query: 50 rows inserted, not 6.
+                    "declare @t table(a int); insert @t select top 50 id from big; select count(*) from @t",
+                    "select 1; select 2 x",
+                ],
+            ),
+            (
+                "clickhouse://me:pw@127.0.0.1:38123/default",
+                &[
+                    "select NULL a, '' b, 'x\ty' c, [1,2] d, toDecimal64(1.5, 2) e, 18446744073709551615 big",
+                    "select count() from (select * from big)",
+                    "select id from big order by id limit 3",
+                    "select 1 format TSV",
+                    "select nope",
+                    "create table if not exists tmp_s (a Int32) engine=Memory",
+                    "insert into tmp_s values (1)",
+                    "drop table tmp_s",
+                ],
+            ),
         ];
         crate::db::set_row_limit(5);
         for (url, qs) in cases {
