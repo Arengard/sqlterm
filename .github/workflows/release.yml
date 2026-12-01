@@ -8,6 +8,9 @@ on:
     branches: [main]
     paths: [Cargo.lock, .github/workflows/release.yml]
   workflow_dispatch:
+  # Mondays 06:00 UTC: restoring the cache resets GitHub's 7-day eviction, so tags never start cold.
+  schedule:
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: write
