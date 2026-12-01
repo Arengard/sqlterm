@@ -192,12 +192,8 @@ enum Popup {
         sel: usize,
         before: usize,
     },
-    /// New/edit connection: asks for the name, then the URL.
-    Prompt {
-        input: TextArea<'static>,
-        name: Option<String>,
-        editing: Option<usize>,
-    },
+    /// New/edit connection form.
+    ConnForm(Box<crate::connform::ConnForm>),
     Picker {
         input: TextArea<'static>,
         sel: usize,
@@ -278,8 +274,7 @@ impl Popup {
     /// The text input, for popups that have one.
     fn input_mut(&mut self) -> Option<&mut TextArea<'static>> {
         match self {
-            Popup::Prompt { input, .. }
-            | Popup::Picker { input, .. }
+            Popup::Picker { input, .. }
             | Popup::Finder { input, .. }
             | Popup::Columns { input, .. }
             | Popup::Export { input, .. }
@@ -292,6 +287,7 @@ impl Popup {
             | Popup::Help { .. }
             | Popup::Themes { .. }
             | Popup::TableForm(_)
+            | Popup::ConnForm(_)
             | Popup::MoveTo { .. }
             | Popup::Follow { .. }
             | Popup::Translate { .. } => None,
@@ -624,6 +620,8 @@ struct Completion {
     sel: usize,
     /// Chars before the cursor that the accepted item replaces.
     prefix: usize,
+    /// Esc was pressed with the menu open (vim): hjkl / enter drive the menu from normal mode.
+    nav: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -843,7 +841,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             H::Key("a  n", "In the explorer, add a new connection."),
             H::Key("space d n", "Add a new connection from anywhere."),
             H::Text(
-                "sqlterm asks for a name, then for a URL or file path. It tries to open it and saves it only if that works. If it fails, the error shows at the bottom and the prompt stays open so you can fix it. While typing the URL, ctrl+t tests it without saving.",
+                "A form opens: name, type (←→ to pick PostgreSQL, MySQL, SQL Server, DuckDB, SQLite, ...), then that type's fields (host, port, user, password, database, SSH jump host, options). Other (URL) takes any URL below. tab or ↑↓ move between fields; ctrl+t tests without saving; enter connects and saves only if that works. On failure the error shows and the field it points at turns red. e on a connection edits it in the same form.",
             ),
             H::Blank,
             H::Text("What you can type as the URL or path"),
@@ -1820,7 +1818,7 @@ impl App {
     }
 
     fn new_connection(&mut self) {
-        self.popup = Some(Popup::Prompt { input: input(""), name: None, editing: None });
+        self.popup = Some(Popup::ConnForm(Box::new(crate::connform::ConnForm::new("", "", None))));
     }
 
     // ---- query execution ----
@@ -2811,7 +2809,8 @@ impl App {
                 }
             }
             Item::Conn(i) if matches!(key.code, KeyCode::Char('e' | 'r')) => {
-                self.popup = Some(Popup::Prompt { input: input(&self.conns[i].name), name: None, editing: Some(i) });
+                let url = crate::secrets::load(&self.conns[i].name, &self.conns[i].url);
+                self.popup = Some(Popup::ConnForm(Box::new(crate::connform::ConnForm::new(&self.conns[i].name, &url, Some(i)))));
             }
             Item::Conn(i) if matches!(key.code, KeyCode::Char('d') | KeyCode::Delete) => {
                 let message = format!("Delete connection {}? (y/n)", self.conns[i].name);
@@ -3144,6 +3143,23 @@ impl App {
             }
             return self.on_insert(key);
         }
+        if let Some(c) = self.completion.as_mut().filter(|c| c.nav) {
+            let n = c.items.len();
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => c.sel = (c.sel + 1) % n,
+                KeyCode::Char('k') | KeyCode::Up => c.sel = (c.sel + n - 1) % n,
+                KeyCode::Char('l') | KeyCode::Enter | KeyCode::Tab => {
+                    self.mode = Mode::Insert;
+                    return self.on_insert(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+                }
+                KeyCode::Char('h') | KeyCode::Esc => self.completion = None,
+                _ => {
+                    self.completion = None;
+                    return self.on_normal(key);
+                }
+            }
+            return true;
+        }
         match self.mode {
             Mode::Insert => self.on_insert(key),
             Mode::Visual | Mode::VisualLine => self.on_visual(key),
@@ -3156,7 +3172,7 @@ impl App {
         if let Some(c) = &mut self.completion {
             let n = c.items.len();
             match key.code {
-                KeyCode::Tab => {
+                KeyCode::Tab | KeyCode::Enter => {
                     let (item, kind, prefix) = (c.items[c.sel].clone(), c.kinds[c.sel], c.prefix);
                     self.completion = None;
                     match kind {
@@ -3177,6 +3193,11 @@ impl App {
                 KeyCode::Char('j' | 'n') if ctrl => c.sel = (c.sel + 1) % n,
                 KeyCode::Up => c.sel = (c.sel + n - 1) % n,
                 KeyCode::Char('k' | 'p') if ctrl => c.sel = (c.sel + n - 1) % n,
+                // vim: leave insert but keep the menu, so hjkl / enter drive it.
+                KeyCode::Esc if self.settings.vim => {
+                    c.nav = true;
+                    self.mode = Mode::Normal;
+                }
                 KeyCode::Esc => self.completion = None,
                 _ => return self.insert_key(key),
             }
@@ -3340,7 +3361,7 @@ impl App {
             snippet::Fill::Complete => columns(self),
             _ => vec![],
         };
-        self.completion = (!items.is_empty()).then(|| Completion { kinds: vec![CItem::Word; items.len()], items, sel: 0, prefix: 0 });
+        self.completion = (!items.is_empty()).then(|| Completion { kinds: vec![CItem::Word; items.len()], items, sel: 0, prefix: 0, nav: false });
     }
 
     /// Takes what was typed into the current variable (copying it to its other spots) and goes to the next or
@@ -3436,11 +3457,25 @@ impl App {
         let lowercase_kw = prefix.chars().all(|c| !c.is_uppercase());
         let mut cands: Vec<String> = vec![];
         let names: Vec<String> = self.objects.iter().filter(|n| n.kind.is_relation() || n.kind == Kind::Function).map(|n| n.name.clone()).collect();
+        let sql = self.editor.lines().join(" ").to_lowercase();
+        let used: BTreeSet<&str> = sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+        // Aliases: `invoice i` / `invoice as i` makes `i.` complete invoice's columns.
+        let toks: Vec<&str> = sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|t| !t.is_empty()).collect();
+        let is_table = |t: &str| self.objects.iter().any(|o| o.kind.is_relation() && o.name.to_lowercase() == t);
+        let qual = qual.map(|q| {
+            (1..toks.len())
+                .filter(|&i| toks[i] == q)
+                .find_map(|i| [i - 1, i.wrapping_sub(2)].into_iter().find(|&j| j < i && (j + 1 == i || toks[j + 1] == "as") && is_table(toks[j])))
+                .map_or(q.clone(), |j| toks[j].to_string())
+        });
         let index = self.column_index();
+        // Only columns of tables the query names; every table's when it names none yet.
+        let in_query = |t: &String| used.contains(t.to_lowercase().as_str());
+        let any_used = index.iter().any(|(t, _)| in_query(t));
         match &qual {
             Some(q) => cands.extend(index.iter().filter(|(t, _)| t.to_lowercase() == *q).flat_map(|(_, c)| c.iter().cloned())),
             None => {
-                cands.extend(index.iter().flat_map(|(_, c)| c.iter().cloned()));
+                cands.extend(index.iter().filter(|(t, _)| !any_used || in_query(t)).flat_map(|(_, c)| c.iter().cloned()));
                 cands.extend(names);
                 cands.extend(KEYWORDS.iter().map(|k| if lowercase_kw { k.to_lowercase() } else { k.to_string() }));
             }
@@ -3472,7 +3507,7 @@ impl App {
         }
         kinds.extend(words.iter().map(|_| CItem::Word));
         items.extend(words);
-        (!items.is_empty()).then(|| Completion { items, kinds, sel: 0, prefix: prefix.chars().count() })
+        (!items.is_empty()).then(|| Completion { items, kinds, sel: 0, prefix: prefix.chars().count(), nav: false })
     }
 
     /// Cursor motions shared by normal, visual and operator-pending modes. Returns false if `key` isn't one.
@@ -4087,6 +4122,13 @@ impl App {
 
     /// Bracketed paste: text for the focused input, else dropped files to import.
     fn on_paste(&mut self, text: String) {
+        if let Some(Popup::ConnForm(form)) = &mut self.popup {
+            let f = form.field();
+            if let Some(v) = form.value_mut(f) {
+                v.push_str(text.trim());
+            }
+            return;
+        }
         if let Some(Popup::TableForm(form)) = &mut self.popup {
             // Tabs move between fields as typed; line breaks are dropped.
             for c in text.chars().filter(|c| !matches!(c, '\r' | '\n')) {
@@ -4656,48 +4698,72 @@ impl App {
                     return;
                 }
             }
-            Popup::Prompt { input: inp, name, editing } => {
-                if ctrl && key.code == KeyCode::Char('t') && name.is_some() {
-                    self.status = match db::open_with_notes(inp.lines()[0].trim()) {
-                        Ok(_) => Ok("the connection works (enter saves it)".into()),
-                        Err(e) => err(e),
-                    };
-                } else if key.code != KeyCode::Enter {
-                    inp.input(key);
-                } else {
-                    let text = inp.lines()[0].trim().to_string();
-                    if text.is_empty() {
-                    } else if name.is_none() {
-                        let url = editing.map(|i| crate::secrets::load(&self.conns[i].name, &self.conns[i].url)).unwrap_or_default();
-                        *name = Some(text);
-                        *inp = input(&url);
-                    } else {
-                        // Only store connections that actually open, so typos don't get saved.
-                        match db::open_with_notes(&text) {
-                            Ok((db, notes)) => {
-                                let conn = Conn { name: name.take().unwrap(), url: text, saved: true };
-                                let i = match *editing {
-                                    Some(i) => {
-                                        if let Some(folder) = self.settings.folders.remove(&self.conns[i].name) {
-                                            self.settings.folders.insert(conn.name.clone(), folder);
-                                            self.save_settings();
-                                        }
-                                        self.conns[i] = conn;
-                                        i
-                                    }
-                                    None => {
-                                        self.conns.push(conn);
-                                        self.conns.len() - 1
-                                    }
-                                };
-                                self.save_conns();
-                                self.disconnect();
-                                self.adopt(i, db, &notes);
-                                return;
-                            }
-                            Err(e) => self.status = err(e),
+            Popup::ConnForm(form) => {
+                use crate::connform::Field;
+                let field = form.field();
+                let n = form.fields().len();
+                let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                match key.code {
+                    KeyCode::Tab | KeyCode::Down => form.at = (form.at + 1) % n,
+                    KeyCode::Char('n' | 'j') if ctrl => form.at = (form.at + 1) % n,
+                    KeyCode::BackTab | KeyCode::Up => form.at = (form.at + n - 1) % n,
+                    KeyCode::Char('p' | 'k') if ctrl => form.at = (form.at + n - 1) % n,
+                    KeyCode::Left | KeyCode::Char('h') if field == Field::Type => form.cycle_kind(-1),
+                    KeyCode::Right | KeyCode::Char('l' | ' ') if field == Field::Type => form.cycle_kind(1),
+                    KeyCode::Char('t') if ctrl => {
+                        form.error = None;
+                        match form.validate().map_err(|(f, e)| (Some(f), e)).and_then(|_| db::open_with_notes(&form.url()).map_err(|e| (Some(form.blame(&format!("{e:#}"))), format!("{e:#}")))) {
+                            Ok(_) => (form.bad, self.status) = (None, Ok("the connection works (enter saves it)".into())),
+                            Err((f, e)) => (form.bad, form.error) = (f, Some(e)),
                         }
                     }
+                    KeyCode::Enter => {
+                        form.error = None;
+                        if let Err((f, e)) = form.validate() {
+                            (form.bad, form.error) = (Some(f), Some(e));
+                        } else {
+                            let text = form.url();
+                            // Only store connections that actually open, so typos don't get saved.
+                            match db::open_with_notes(&text) {
+                                Ok((db, notes)) => {
+                                    let conn = Conn { name: form.name.trim().to_string(), url: text, saved: true };
+                                    let i = match form.editing {
+                                        Some(i) => {
+                                            if let Some(folder) = self.settings.folders.remove(&self.conns[i].name) {
+                                                self.settings.folders.insert(conn.name.clone(), folder);
+                                                self.save_settings();
+                                            }
+                                            self.conns[i] = conn;
+                                            i
+                                        }
+                                        None => {
+                                            self.conns.push(conn);
+                                            self.conns.len() - 1
+                                        }
+                                    };
+                                    self.save_conns();
+                                    self.disconnect();
+                                    self.adopt(i, db, &notes);
+                                    return;
+                                }
+                                Err(e) => {
+                                    let e = format!("{e:#}");
+                                    (form.bad, form.error) = (Some(form.blame(&e)), Some(e));
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => _ = form.value_mut(field).and_then(|v| v.pop()),
+                    KeyCode::Char('u') if ctrl => _ = form.value_mut(field).map(String::clear),
+                    KeyCode::Char(c) if !ctrl => {
+                        if let Some(v) = form.value_mut(field) {
+                            v.push(if shift { c.to_ascii_uppercase() } else { c });
+                            if form.bad == Some(field) {
+                                form.bad = None;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -4990,7 +5056,7 @@ impl App {
         let title = if self.tree_filtering || !self.tree_filter.is_empty() { format!(" Explorer /{} ", self.tree_filter) } else { " Explorer ".into() };
         let block = Block::bordered().title(title).border_style(border(focused));
         if self.conns.is_empty() {
-            let text = "No connections.\n\nPress a to add one\n(a .duckdb/.sqlite file path,\nor a postgres://, mysql://, sqlserver://... URL),\nor space d c to pick a Docker container.";
+            let text = "No connections.\n\nPress a to add one\n(DuckDB, SQLite, PostgreSQL,\nMySQL, SQL Server, ... or any URL),\nor space d c to pick a Docker container.";
             f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block), area);
             return;
         }
@@ -5750,16 +5816,44 @@ impl App {
                 clear(f, r);
                 f.render_widget(&*inp, r);
             }
-            Popup::Prompt { input: inp, name, editing } => {
-                let r = centered(area, 80, 3);
-                let verb = if editing.is_some() { "Edit" } else { "New" };
-                let title = match name {
-                    None => format!(" {verb} connection: name "),
-                    Some(n) => format!(" {n}: URL or file path (e.g. data.duckdb, postgres://user:pass@host/db) "),
-                };
-                inp.set_block(boxed(title));
+            Popup::ConnForm(form) => {
+                let t = theme::get();
+                let kind = form.kind();
+                let mut lines = vec![];
+                for (i, fld) in form.fields().into_iter().enumerate() {
+                    let at = i == form.at;
+                    let val = form.value(fld);
+                    let shown = match fld {
+                        crate::connform::Field::Password => "•".repeat(val.chars().count()),
+                        crate::connform::Field::Type => format!("‹ {val} ›"),
+                        _ => val.to_string(),
+                    };
+                    let label = format!("{:>15}  ", fld.label(kind));
+                    let label = if form.bad == Some(fld) { label.fg(t.error).bold() } else if at { label.fg(t.accent).bold() } else { label.fg(t.muted) };
+                    let mut spans = vec![label];
+                    if at {
+                        spans.push(Span::styled(format!("{shown}▏"), Style::new().fg(t.accent).bold()));
+                    } else {
+                        spans.push(shown.into());
+                    }
+                    if val.is_empty() || at {
+                        spans.push(format!("  {}", fld.hint(kind)).fg(t.muted));
+                    }
+                    lines.push(Line::from(spans));
+                }
+                lines.push(Line::default());
+                lines.push(Line::from(vec!["            URL  ".fg(t.muted), conn_name(&form.url()).fg(t.muted)]));
+                lines.push(Line::default());
+                match &form.error {
+                    Some(e) => lines.push(Line::from(e.clone()).fg(t.error)),
+                    None => lines.push(Line::from("tab/↑↓ field · ←→ change type · ctrl+t test · enter connect & save · esc cancel").fg(t.muted)),
+                }
+                let title = if form.editing.is_some() { " Edit connection " } else { " New connection " };
+                let w = area.width.saturating_sub(4).min(100);
+                let h = lines.iter().map(|l| wrap(&l.to_string(), w.saturating_sub(2) as usize).len().max(1) as u16).sum::<u16>() + 2;
+                let r = centered(area, w, h);
                 clear(f, r);
-                f.render_widget(&*inp, r);
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(boxed(title.into())), r);
             }
             Popup::Queries { library, sel, filter, filtering } => {
                 *sel = (*sel).min(queries.len().saturating_sub(1));
@@ -6902,6 +6996,73 @@ mod tests {
         app.keymap = crate::keymap::Keymap::from_file(file).0;
         assert_eq!(run(&mut app, "test", "s'"), "'test'");
         assert_eq!(run(&mut app, "ab cd ef gh", "veeeS'"), "'ab cd ef' gh");
+    }
+
+    #[test]
+    fn connection_form_builds_tests_and_saves() {
+        let dir = std::env::temp_dir().join(format!("sqlterm-form-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.sqlite");
+        rusqlite::Connection::open(&path).unwrap().execute_batch("create table t(a int)").unwrap();
+        let mut app = App::new(vec![]);
+        app.new_connection();
+        // Postgres with no host: enter names the Host field instead of trying.
+        press(&mut app, "mine<Tab><Right><Right><Tab>");
+        let Some(Popup::ConnForm(form)) = &app.popup else { panic!("form closed") };
+        assert_eq!(form.kind().name, "PostgreSQL");
+        assert_eq!(form.v.port, "5432");
+        let _ = form;
+        press(&mut app, "<CR>");
+        let Some(Popup::ConnForm(form)) = &app.popup else { panic!("form closed") };
+        assert_eq!(form.bad, Some(crate::connform::Field::Host), "{:?}", form.error);
+        // Back to SQLite file, point it at the file: enter connects and saves the URL.
+        press(&mut app, "<S-Tab><Left><Tab>");
+        let Some(Popup::ConnForm(form)) = &mut app.popup else { panic!("form closed") };
+        assert_eq!(form.kind().name, "SQLite file");
+        form.v.path = path.to_string_lossy().into();
+        press(&mut app, "<CR>");
+        assert!(app.popup.is_none(), "{:?}", app.status);
+        let c = app.conns.last().unwrap();
+        assert_eq!((c.name.as_str(), c.url.clone()), ("mine", format!("sqlite://{}", path.display())));
+        assert!(app.objects.iter().any(|o| o.name == "t"));
+        // e reopens it with the same fields.
+        let form = crate::connform::ConnForm::new(&c.name, &c.url, Some(0));
+        assert_eq!((form.kind().name, form.url()), ("SQLite file", c.url.clone()));
+    }
+
+    #[test]
+    fn completion_menu_driven_from_normal_mode() {
+        let mut app = App::new(vec![("m".into(), ":memory:".into())]);
+        app.connect(0);
+        app.db.as_mut().unwrap().query("CREATE TABLE t (fk_a INT, fk_b INT)").unwrap();
+        app.reload_objects();
+        app.focus(Pane::Query);
+        app.set_query("select fk from t");
+        press(&mut app, "A");
+        app.editor.move_cursor(tui_textarea::CursorMove::Jump(0, 9));
+        press(&mut app, "_");
+        press(&mut app, "<BS>");
+        let first = app.completion.as_ref().map(|c| c.items[0].clone()).expect("menu");
+        // Only columns of tables in the query: u's columns don't show.
+        app.db.as_mut().unwrap().query("CREATE TABLE u (fk_zzz INT)").unwrap();
+        app.reload_objects();
+        app.all_columns = None;
+        press(&mut app, "_<BS>");
+        assert!(!app.completion.as_ref().unwrap().items.contains(&"fk_zzz".to_string()));
+        press(&mut app, "<Esc>");
+        assert_eq!(app.mode, Mode::Normal);
+        press(&mut app, "jk<CR>");
+        assert!(app.completion.is_none());
+        assert!(app.editor.lines()[0].starts_with(&format!("select {first}")), "{:?}", app.editor.lines());
+        // An alias completes its table's columns, with or without AS.
+        for q in ["select x. from t x", "select x. from t as x"] {
+            app.set_query(q);
+            app.editor.move_cursor(tui_textarea::CursorMove::Jump(0, 9));
+            press(&mut app, "i_<BS>");
+            let items = app.completion.as_ref().map(|c| c.items.clone()).unwrap_or_default();
+            assert!(items.ends_with(&["fk_a".to_string(), "fk_b".to_string()]), "{q}: {items:?}");
+            press(&mut app, "<Esc><Esc>");
+        }
     }
 
     #[test]
